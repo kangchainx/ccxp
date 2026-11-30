@@ -13,9 +13,7 @@
 
 ## See ccxp in action
 
-<!-- ccxp-launch-video: paste the uploaded 75s video URL here -->
-
-<p align="center"><img src="media/ccxp-demo.gif" alt="Codex hands a game build to Claude Code, which plans it and sends three hands-on jobs back to Codex" width="960" /></p>
+https://github.com/user-attachments/assets/9709ac2e-f5b2-47f4-8b8b-5844a67e1330
 
 **Claude Code plans. Codex executes.** In the 75-second film, Codex asks Claude Code to lead a browser game build. Claude Code splits the work and sends playtesting, asset design and the launch page back to the same Codex thread.
 
