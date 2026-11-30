@@ -13,9 +13,7 @@
 
 ## 看 ccxp 怎么工作
 
-<!-- ccxp-launch-video: paste the uploaded 75s video URL here -->
-
-<p align="center"><img src="media/ccxp-demo.gif" alt="Codex 把游戏开发交给 Claude Code，Claude Code 规划后把三项动手的任务派回 Codex" width="960" /></p>
+https://github.com/user-attachments/assets/9709ac2e-f5b2-47f4-8b8b-5844a67e1330
 
 **Claude Code 规划，Codex 执行。** 75 秒的宣传片里，Codex 请 Claude Code 牵头做一个浏览器小游戏。Claude Code 拆好任务，把试玩、素材设计和发布页三件事派回同一个 Codex 线程。
 
