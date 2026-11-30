@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Link one Codex thread with one Claude Code session on this Mac."""
 import argparse
+from datetime import datetime, timezone
 import fcntl
 import hashlib
 import json
 import os
+import re
 import shlex
 import shutil
 import socket
@@ -47,16 +49,37 @@ def database():
             seq INTEGER PRIMARY KEY, sid TEXT NOT NULL, identity TEXT NOT NULL,
             role TEXT NOT NULL, body TEXT NOT NULL, UNIQUE(sid, identity)
         );
+        CREATE TABLE IF NOT EXISTS heartbeat_turns (
+            sid TEXT NOT NULL, reply_id TEXT NOT NULL, PRIMARY KEY(sid, reply_id)
+        );
+        CREATE VIEW IF NOT EXISTS business_messages AS
+            SELECT m.* FROM messages m WHERE NOT EXISTS (
+                SELECT 1 FROM heartbeat_turns h WHERE h.sid=m.sid AND h.reply_id=m.identity
+            );
         CREATE INDEX IF NOT EXISTS messages_sid_seq ON messages(sid, seq);
     """)
-    if con.execute("PRAGMA user_version").fetchone()[0] == 0:
+    if con.execute("PRAGMA user_version").fetchone()[0] < 2:
         with con:
             con.execute("BEGIN IMMEDIATE")
-            if con.execute("PRAGMA user_version").fetchone()[0] == 0:
-                # Older indexes included Claude's synthetic compact summaries.
-                # Re-read each Claude stream on next use, keeping its genuine rows.
+            version = con.execute("PRAGMA user_version").fetchone()[0]
+            if version == 0:
                 con.execute("UPDATE streams SET inode=NULL,pos=0 WHERE sid IN (SELECT claude FROM pairs)")
-                con.execute("PRAGMA user_version=1")
+            if version < 2:
+                # Replay native turn attribution lazily, including a turn still in progress.
+                con.execute("UPDATE streams SET inode=NULL,pos=0 WHERE sid IN (SELECT codex FROM pairs)")
+                # If a legacy log is offline, its indexed scheduler envelopes still need filtering.
+                rows = con.execute("""SELECT m.sid,m.identity,m.body,s.path FROM messages m
+                    JOIN pairs p ON p.codex=m.sid LEFT JOIN streams s ON s.sid=m.sid
+                    WHERE m.role='assistant' AND m.identity LIKE '%/reply' AND m.body LIKE '%<heartbeat>%'""")
+                for row in rows:
+                    if row["path"] and Path(row["path"]).is_file():
+                        continue
+                    if re.fullmatch(r"\s*<heartbeat>\s*<automation_id>[^<>]+</automation_id>\s*"
+                                    r"<decision>(?:DONT_NOTIFY|NOTIFY)</decision>\s*"
+                                    r"<message>.+?</message>\s*</heartbeat>\s*", row["body"], re.S):
+                        con.execute("INSERT OR IGNORE INTO heartbeat_turns VALUES (?,?)",
+                                    (row["sid"], row["identity"]))
+                con.execute("PRAGMA user_version=2")
     return con
 
 
@@ -130,6 +153,19 @@ def collect(con, side, sid):
                 compaction = record.get("uuid") or record.get("timestamp") or str(end)
             if side == "claude" and (record.get("isCompactSummary") or record.get("isVisibleInTranscriptOnly")):
                 con.execute("DELETE FROM messages WHERE sid=? AND identity=?", (sid, record.get("uuid")))
+            if side == "codex" and record.get("type") == "event_msg":
+                payload = record.get("payload", {})
+                if (payload.get("type") == "task_started" and payload.get("turn_id")
+                        and (payload.get("turn_attribution") or {}).get("turn_trigger")
+                        == "automation_heartbeat_scheduled"):
+                    con.execute("INSERT OR IGNORE INTO heartbeat_turns VALUES (?,?)",
+                                (sid, payload["turn_id"] + "/reply"))
+                if payload.get("type") == "task_complete" and con.execute(
+                    "SELECT 1 FROM heartbeat_turns WHERE sid=? AND reply_id=?",
+                    (sid, payload["turn_id"] + "/reply"),
+                ).fetchone():
+                    end = src.tell()
+                    continue
             event = visible(side, record)
             if event and event[2]:
                 con.execute("INSERT OR IGNORE INTO messages(sid,identity,role,body) VALUES (?,?,?,?)",
@@ -170,7 +206,7 @@ def hook(side):
         # Only native turns from the peer are useful back here. In particular a
         # queued Codex user message may contain this Claude session's own send.
         echo = "[Claude Code → Codex]" if peer == "codex" else "[Codex → Claude Code]"
-        rows = con.execute("""SELECT seq,role,body FROM messages
+        rows = con.execute("""SELECT seq,role,body FROM business_messages
             WHERE sid=? AND seq>? AND NOT (role='user' AND substr(ltrim(body),1,?)=?)
             ORDER BY seq DESC""", (peer_id, previous, len(echo), echo))
         parts = []
@@ -279,7 +315,7 @@ def claude_transcript(sid, cwd):
 def remove_pair(con, row):
     con.execute("DELETE FROM handoffs WHERE codex=? AND claude=?", (row["codex"], row["claude"]))
     con.execute("DELETE FROM sync_cursor WHERE recipient IN (?,?)", (row["codex"], row["claude"]))
-    for table in ("streams", "messages", "compactions"):
+    for table in ("streams", "messages", "compactions", "heartbeat_turns"):
         con.execute(f"DELETE FROM {table} WHERE sid IN (?,?)", (row["codex"], row["claude"]))
     con.execute("DELETE FROM pairs WHERE codex=?", (row["codex"],))
 
@@ -468,10 +504,69 @@ def turn_ended(transcript):
             return True
 
 
+class ClaudeErrorTail:
+    """Read new, explicitly marked API failures from the paired main transcript."""
+    def __init__(self, sid, path):
+        self.sid = sid
+        self.path = Path(path) if path else None
+        self.started = datetime.now(timezone.utc)
+        self.reported = set()
+        self.inode, self.pos = None, 0
+        if self.path:
+            try:
+                st = self.path.stat()
+                self.inode, self.pos = st.st_ino, st.st_size
+            except FileNotFoundError:
+                pass
+
+    def poll(self):
+        if not self.path or not self.path.is_file():
+            root = Path(os.environ.get("CLAUDE_CONFIG_DIR", Path.home() / ".claude"))
+            paths = list((root / "projects").glob(f"*/{self.sid}.jsonl"))
+            if len(paths) != 1:
+                return
+            self.path = paths[0]
+        try:
+            src = self.path.open("rb")
+        except OSError:
+            return  # A missing status source must not disable the reply socket.
+        with src:
+            st = os.fstat(src.fileno())
+            if st.st_ino != self.inode or st.st_size < self.pos:
+                self.inode, self.pos = st.st_ino, 0
+            src.seek(self.pos)
+            for line in src:
+                if not line.endswith(b"\n"):
+                    break
+                self.pos = src.tell()
+                if b'"isApiErrorMessage"' not in line:
+                    continue
+                try:
+                    record = json.loads(line)
+                    if (not isinstance(record, dict) or record.get("type") != "assistant"
+                            or record.get("sessionId") != self.sid
+                            or record.get("isSidechain") or record.get("isApiErrorMessage") is not True):
+                        continue
+                    occurred = datetime.fromisoformat(record["timestamp"].replace("Z", "+00:00"))
+                    if occurred < self.started:
+                        continue
+                except (ValueError, KeyError, TypeError, AttributeError):
+                    continue
+                identity = record.get("uuid") or record["timestamp"]
+                if identity in self.reported:
+                    continue
+                self.reported.add(identity)
+                code = record.get("apiError")
+                reason = code if isinstance(code, str) and re.fullmatch(r"[a-z0-9_]{1,60}", code) else "API error"
+                print(f"[ccxp 状态] 配对的 Claude Code 会话报告了 API 错误（{reason}）。"
+                      "请核对任务是否中断；仍可接收回信，无需重复派工。", flush=True)
+
+
 def listen(request, timeout):
     cid = os.environ.get("CODEX_THREAD_ID")
     with database() as con:
-        pair = con.execute("SELECT p.*,s.path FROM pairs p JOIN streams s ON s.sid=p.codex WHERE p.codex=?",
+        pair = con.execute("""SELECT p.*,s.path,c.path AS claude_path FROM pairs p JOIN streams s ON s.sid=p.codex
+            LEFT JOIN streams c ON c.sid=p.claude WHERE p.codex=?""",
                            (cid,)).fetchone()
     if not pair or Path(pair["cwd"]).resolve() != Path.cwd().resolve():
         raise ValueError("请从已配对的 Codex 会话和工作区开始监听。")
@@ -488,12 +583,14 @@ def listen(request, timeout):
         path.unlink(missing_ok=True)
         server.bind(str(path))
         try:
+            errors = ClaudeErrorTail(pair["claude"], pair["claude_path"])
             server.listen()
             if request:
                 print(send("codex", request), flush=True)
             print("本轮正在接收 Claude Code 回信。", flush=True)
             until = time.monotonic() + timeout
             while time.monotonic() < until and not turn_ended(transcript):
+                errors.poll()
                 server.settimeout(min(2, max(0.01, until - time.monotonic())))
                 try:
                     conn, _ = server.accept()
@@ -689,9 +786,9 @@ def main():
                 parser.error("--limit must be positive")
             # Keep the original unfiltered history format for existing callers.
             if args.limit is None and args.through is None and not args.after:
-                rows = con.execute("SELECT role,body FROM messages WHERE sid=? ORDER BY seq", (args.sid,))
+                rows = con.execute("SELECT role,body FROM business_messages WHERE sid=? ORDER BY seq", (args.sid,))
             else:
-                rows = con.execute("""SELECT * FROM (SELECT seq,role,body FROM messages
+                rows = con.execute("""SELECT * FROM (SELECT seq,role,body FROM business_messages
                     WHERE sid=? AND seq>? AND (? IS NULL OR seq<=?)
                     ORDER BY seq DESC LIMIT ?) ORDER BY seq""",
                     (args.sid, args.after, args.through, args.through, args.limit or -1))
