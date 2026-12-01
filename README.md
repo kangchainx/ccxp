@@ -58,8 +58,8 @@ The target Claude Code session must be running to receive a handoff. Rebinding c
 
 | When | What happens |
 | --- | --- |
-| You submit a normal prompt | The hook adds newly available user messages and final replies from the peer. After the initial sync, an ordinary turn with no new peer content adds nothing. |
-| Codex needs a reply in its current turn | `listen --request` opens the listener before sending. Claude’s replies arrive in order while the listener is active. Without a listener, replies go to the Codex queue. |
+| You submit a normal prompt | The hook adds newly available user messages and final replies from the peer. Codex also receives the waiting instructions on paired turns with no new peer text. |
+| Codex needs a reply in its current turn | `listen --request` opens the listener before sending. Claude sends progress with `--progress-for ID` and the result with `--result-for ID`. Codex consumes the matching result and verifies it before concluding. Use `listen --resume ID` after a timeout to read saved replies without resending. |
 | An active handoff exceeds 9,000 UTF-8 bytes | Codex receives an excerpt. Claude receives a short reference and reads the excerpt locally. Either peer can retrieve omitted text by page when the task needs it. |
 | A client compacts its context | The next prompt receives a one-time reminder with the send and history commands. |
 
@@ -74,7 +74,7 @@ Run these from the bound workspace using the path to your installed `pair.py`.
 | Ask Claude and receive replies in this Codex turn | `pair.py listen --request "Review the current diff"` |
 | List pending Claude choices from Codex (also shown by `listen`) | `pair.py questions` |
 | Submit the second option and wait for Claude’s tool receipt | `pair.py answer <form-id> --choice 2` |
-| Send a result from Claude | `pair.py send --from claude --message "Checks passed. No reply needed."` |
+| Return the requested result from Claude | `pair.py send --from claude --result-for ID --message "Checks passed: …"` |
 | Read the five most recent peer entries from Codex | `pair.py history --peer-of codex --limit 5` |
 | Remove a pairing and its local index | `pair.py unlink <codex-thread-id>` |
 

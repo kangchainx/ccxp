@@ -112,6 +112,107 @@ class SyncStatusTests(unittest.TestCase):
             finally:
                 listener.kill()
 
+    def test_request_wait_survives_progress_old_replies_and_timeout(self):
+        request, old = uuid.uuid4().hex, uuid.uuid4().hex
+        with sqlite3.connect(self.root / "pairs.sqlite3") as con:
+            con.executemany("INSERT INTO requests(id,codex,claude) VALUES (?,?,?)",
+                            [(rid, self.codex, self.claude) for rid in (request, old)])
+        self.cli("send", "--from", "claude", "--result-for", old, "--message", "stale result")
+        self.cli("send", "--from", "claude", "--progress-for", request, "--message", "checking")
+        cli = [sys.executable, str(pair.SCRIPT), "listen", "--resume", request]
+        timed = subprocess.run(cli + ["--timeout", "1"], env=self.env, cwd=self.root, capture_output=True,
+                               text=True, timeout=5)
+        self.assertNotEqual(timed.returncode, 0)
+        self.assertIn("listen --resume " + request, timed.stderr)
+        self.assertIn(f"[ccxp 进度 {request}] checking", timed.stdout)
+        self.assertNotIn("stale result", timed.stdout)
+        with subprocess.Popen(cli, env=self.env, cwd=self.root, text=True, stdout=subprocess.PIPE) as listener:
+            try:
+                self.assertIn("正在接收", listener.stdout.readline())
+                self.assertIn("checking", listener.stdout.readline())
+                self.cli("send", "--from", "claude", "--message", "unrelated final")
+                self.assertIn("[ccxp 其他消息]", listener.stdout.readline())
+                self.assertIsNone(listener.poll())
+                self.cli("send", "--from", "claude", "--result-for", request, "--message", "verified correction")
+                self.assertIn(f"[ccxp 结果 {request}] verified correction", listener.communicate(timeout=5)[0])
+                self.assertEqual(listener.returncode, 0)
+            finally:
+                listener.kill()
+        self.assertIn("verified correction", self.cli("listen", "--resume", request, "--timeout", "1"))
+
+    def stub_claude(self, sessions, records=()):
+        cli = self.root / "claude"
+        cli.write_text("#!/bin/sh\nif [ \"$1\" = agents ]; then cat listing; else cat \"$CCXP_TEST_RELAY\"; fi\n")
+        cli.chmod(0o700)
+        (self.root / "listing").write_text(json.dumps(sessions))
+        relay = self.root / "relay"
+        relay.write_text("\n".join(map(json.dumps, records)))
+        self.env.update(PATH=str(self.root) + os.pathsep + self.env["PATH"], CCXP_TEST_RELAY=str(relay))
+
+    def failed_listen(self, *args):
+        run = subprocess.run([sys.executable, str(pair.SCRIPT), "listen", *args, "--timeout", "10"],
+                             env=self.env, cwd=self.root, capture_output=True, text=True, timeout=5)
+        self.assertEqual(run.returncode, 1, run.stderr)
+        return run
+
+    def test_offline_request_fails_immediately_on_resume(self):
+        self.stub_claude([])
+        run = self.failed_listen("--request", "review")
+        rid = run.stdout.split("]")[0].split()[-1]
+        for error in (run.stderr, self.failed_listen("--resume", rid).stderr):
+            self.assertIn("请求未发送", error)
+            self.assertIn("无法在配对工作区唯一定位", error)
+
+    def test_changed_or_missing_receipt_preserves_request_for_verified_reply(self):
+        sessions = [dict(sessionId=self.claude, name="peer", cwd=str(self.root))]
+        changed = [{"message": {"content": [{"type": "tool_use", "name": "SendMessage", "id": "call",
+                                             "input": {"to": "peer", "message": "altered"}}]}},
+                   {"message": {"content": [{"type": "tool_result", "tool_use_id": "call",
+                                             "content": '{"success": true}'}]}}]
+        for records, reason in ((changed, "正文与原请求不一致"), ([], "未取得")):
+            self.stub_claude(sessions, records)
+            run = self.failed_listen("--request", "review")
+            rid = run.stdout.split("]")[0].split()[-1]
+            self.assertIn(reason, run.stderr)
+            self.assertIn("核对对端收件内容", run.stderr)
+            self.cli("send", "--from", "claude", "--result-for", rid, "--message", "verified")
+            self.assertIn(f"[ccxp 结果 {rid}] verified", self.cli("listen", "--resume", rid))
+
+    def test_unlink_stops_active_request_listener(self):
+        self.check_pair_change(lambda: self.cli("unlink", self.codex))
+
+    def test_rebind_stops_active_request_listener(self):
+        with patch.multiple(pair, ROOT=self.root, DB=self.root / "pairs.sqlite3"), patch.dict(os.environ, self.env), \
+                patch.object(pair, "codex_transcript", return_value=self.cx), \
+                patch.object(pair, "claude_transcript", return_value=self.cc), redirect_stdout(io.StringIO()):
+            self.check_pair_change(lambda: pair.bind("codex", str(uuid.uuid4()), self.root))
+
+    def check_pair_change(self, change):
+        rid = uuid.uuid4().hex
+        with sqlite3.connect(self.root / "pairs.sqlite3") as con:
+            con.execute("INSERT INTO requests(id,codex,claude) VALUES(?,?,?)", (rid, self.codex, self.claude))
+        with subprocess.Popen([sys.executable, str(pair.SCRIPT), "listen", "--resume", rid],
+                              env=self.env, cwd=self.root, text=True, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE) as listener:
+            try:
+                self.assertIn("正在接收", listener.stdout.readline())
+                change()
+                _, error = listener.communicate(timeout=5)
+                self.assertEqual(listener.returncode, 1)
+                self.assertIn("请求已失效", error)
+                self.assertNotIn("--resume", error)
+            finally:
+                listener.kill()
+
+    def test_codex_receives_wait_instructions_without_new_peer_text(self):
+        event = json.dumps(dict(hook_event_name="UserPromptSubmit", cwd=str(self.root),
+                                session_id=self.codex, transcript_path=str(self.cx)))
+        for _ in range(2):
+            context = json.loads(self.cli("hook", "codex", data=event))["hookSpecificOutput"]["additionalContext"]
+            self.assertIn("listen --request", context)
+            self.assertIn("listen --resume ID", context)
+            self.assertIn("retest", context)
+
 
 if __name__ == "__main__":
     unittest.main()

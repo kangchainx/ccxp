@@ -32,6 +32,13 @@ def database():
         CREATE TABLE IF NOT EXISTS pairs (
             codex TEXT PRIMARY KEY, claude TEXT UNIQUE NOT NULL, cwd TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS requests (
+            id TEXT PRIMARY KEY, codex TEXT NOT NULL, claude TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS request_replies (
+            seq INTEGER PRIMARY KEY, request TEXT NOT NULL, final INTEGER NOT NULL, body TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS replies_by_request ON request_replies(request,seq);
         CREATE TABLE IF NOT EXISTS questions (
             id TEXT PRIMARY KEY, codex TEXT NOT NULL, claude TEXT NOT NULL,
             form TEXT NOT NULL, answers TEXT, seen REAL NOT NULL, receipt TEXT
@@ -62,7 +69,7 @@ def database():
             );
         CREATE INDEX IF NOT EXISTS messages_sid_seq ON messages(sid, seq);
     """)
-    if con.execute("PRAGMA user_version").fetchone()[0] < 2:
+    if con.execute("PRAGMA user_version").fetchone()[0] < 3:
         with con:
             con.execute("BEGIN IMMEDIATE")
             version = con.execute("PRAGMA user_version").fetchone()[0]
@@ -83,7 +90,10 @@ def database():
                                     r"<message>.+?</message>\s*</heartbeat>\s*", row["body"], re.S):
                         con.execute("INSERT OR IGNORE INTO heartbeat_turns VALUES (?,?)",
                                     (row["sid"], row["identity"]))
-                con.execute("PRAGMA user_version=2")
+            if version < 3:
+                if "unsent_reason" not in {r["name"] for r in con.execute("PRAGMA table_info(requests)")}:
+                    con.execute("ALTER TABLE requests ADD COLUMN unsent_reason TEXT")
+                con.execute("PRAGMA user_version=3")
     return con
 
 
@@ -204,7 +214,7 @@ def hook(side):
         cursor = con.execute("SELECT last_seq FROM sync_cursor WHERE recipient=?", (sid,)).fetchone()
         previous = cursor["last_seq"] if cursor else 0
         latest = con.execute("SELECT max(seq) FROM messages WHERE sid=?", (peer_id,)).fetchone()[0] or 0
-        if cursor and latest <= previous and not restore:
+        if side != "codex" and cursor and latest <= previous and not restore:
             return
 
         # Only native turns from the peer are useful back here. In particular a
@@ -241,13 +251,19 @@ def hook(side):
             parts.append(line)
             remaining -= len(encoded) + 1
 
-        if not cursor or parts or restore:
+        if side == "codex" or not cursor or parts or restore:
             command = shlex.join([sys.executable, str(SCRIPT)])
-            header = (f"Paired session. For agreed collaboration, hand off necessary work or results directly: {command} send --from {side} --message '<text>'. "
-                      "Summarize goal, constraints, result and next action. Reply only when needed. ")
             if side == "codex":
-                header += (f"When a reply is needed in this turn use {command} listen --request '<text>' "
-                           "in a streaming tool call and consume replies before finishing. ")
+                header = (f"Paired Claude Code. If your conclusion depends on Claude's work, run {command} "
+                          "listen --request '<task and required evidence>' and keep this Codex turn open. "
+                          "Poll the running process through progress and unrelated replies. On timeout or interruption "
+                          "use listen --resume ID without resending. Consume the matching final result, verify its "
+                          "substance and retest as needed before giving the user one integrated final answer. "
+                          f"Use {command} send --from codex --message '<text>' only for notices needing no reply. ")
+            else:
+                header = (f"Paired Codex. Return work for a numbered CCXP request with {command} send --from claude "
+                          "--result-for ID --message '<result and evidence>'. Use --progress-for ID for interim news. "
+                          f"For ordinary messages use {command} send --from claude --message '<text>'. ")
             history = f"{command} history {peer_id} --limit 5"
             if recover_through is not None:
                 history = f"{command} history {peer_id} --after {previous} --through {recover_through} --limit 5"
@@ -317,6 +333,8 @@ def claude_transcript(sid, cwd):
 
 
 def remove_pair(con, row):
+    con.execute("DELETE FROM request_replies WHERE request IN (SELECT id FROM requests WHERE codex=?)", (row["codex"],))
+    con.execute("DELETE FROM requests WHERE codex=?", (row["codex"],))
     con.execute("DELETE FROM questions WHERE codex=? AND claude=?", (row["codex"], row["claude"]))
     con.execute("DELETE FROM handoffs WHERE codex=? AND claude=?", (row["codex"], row["claude"]))
     con.execute("DELETE FROM sync_cursor WHERE recipient IN (?,?)", (row["codex"], row["claude"]))
@@ -567,7 +585,17 @@ class ClaudeErrorTail:
                       "请核对任务是否中断；仍可接收回信，无需重复派工。", flush=True)
 
 
-def listen(request, timeout):
+def check_request(con, request_id, pair):
+    row = con.execute("""SELECT r.unsent_reason FROM requests r JOIN pairs p USING(codex,claude)
+                         WHERE r.id=? AND r.codex=? AND r.claude=?""",
+                      (request_id, pair["codex"], pair["claude"])).fetchone()
+    if not row:
+        raise ValueError("请求已失效或不属于当前配对，请核对是否已解绑或换绑。")
+    if row["unsent_reason"]:
+        raise ValueError(f"请求未发送：{row['unsent_reason']}")
+
+
+def listen(request, timeout, resume=None):
     cid = os.environ.get("CODEX_THREAD_ID")
     with database() as con:
         pair = con.execute("""SELECT p.*,s.path,c.path AS claude_path FROM pairs p JOIN streams s ON s.sid=p.codex
@@ -591,11 +619,46 @@ def listen(request, timeout):
             announced_questions = set()
             errors = ClaudeErrorTail(pair["claude"], pair["claude_path"])
             server.listen()
-            if request:
-                print(send("codex", request), flush=True)
+            request_id = resume
+            if request is not None:
+                if not request.strip():
+                    raise ValueError("请求不能为空。")
+                request_id = uuid.uuid4().hex
+                with con:
+                    inserted = con.execute("""INSERT INTO requests(id,codex,claude,unsent_reason)
+                        SELECT ?,codex,claude,? FROM pairs WHERE codex=? AND claude=?""",
+                                           (request_id, "中继尚未启动。", cid, pair["claude"])).rowcount
+                    if not inserted:
+                        raise ValueError("配对已更换，请核对后再派工。")
+                print(f"[ccxp 请求 {request_id}] 请保留此 ID，以便核对投递状态和回信。", flush=True)
+                cli = shlex.join([sys.executable, str(SCRIPT), "send", "--from", "claude"])
+                instruction = (f"CCXP request {request_id}. Report progress using {cli} --progress-for {request_id} "
+                               f"--message '<update>'. When the requested work is finished, return the actual result "
+                               f"and evidence using {cli} --result-for {request_id} --message '<result>'.")
+                try:
+                    receipt = send("codex", instruction + "\n\n" + request, dispatch_id=request_id)
+                except (ValueError, OSError, sqlite3.Error, subprocess.SubprocessError) as exc:
+                    with con:
+                        con.execute("UPDATE requests SET unsent_reason=? WHERE id=? AND unsent_reason IS NOT NULL",
+                                    (str(exc), request_id))
+                    check_request(con, request_id, pair)
+                    raise ValueError(f"{exc} 请核对对端收件内容和请求 ID，确认后用 listen --resume {request_id} 读取回信。") from exc
+                print(receipt, flush=True)
+            elif resume is not None:
+                check_request(con, resume, pair)
             print("本轮正在接收 Claude Code 回信。", flush=True)
             until = time.monotonic() + timeout
+            last_seq = 0
             while time.monotonic() < until and not turn_ended(transcript):
+                if request_id:
+                    check_request(con, request_id, pair)
+                    for reply in con.execute("SELECT * FROM request_replies WHERE request=? AND seq>? ORDER BY seq",
+                                             (request_id, last_seq)):
+                        label = "结果" if reply["final"] else "进度"
+                        print(f"[ccxp {label} {request_id}] {reply['body']}", flush=True)
+                        last_seq = reply["seq"]
+                        if reply["final"]:
+                            return
                 errors.poll()
                 for form in pending_questions(con, pair):
                     if form["id"] not in announced_questions:
@@ -613,13 +676,18 @@ def listen(request, timeout):
                     if turn_ended(transcript):
                         conn.sendall(b"0")
                         break
-                    print(message, flush=True)
+                    print(("[ccxp 其他消息] " if request_id else "") + message, flush=True)
                     conn.sendall(b"1")
+            if request_id:
+                check_request(con, request_id, pair)
+                raise ValueError(f"尚未消费本请求的最终结果。请用 listen --resume {request_id} 继续等待。")
+            if time.monotonic() >= until:
+                raise ValueError("本次监听超时。如仍依赖对端工作，请检查 history 并继续 listen。")
         finally:
             path.unlink(missing_ok=True)
 
 
-def send(side, text):
+def send(side, text, *, result_for=None, progress_for=None, dispatch_id=None):
     """Deliver text into the paired session as a new turn, the way Claude Code sessions message each other."""
     variable = "CODEX_THREAD_ID" if side == "codex" else "CLAUDE_CODE_SESSION_ID"
     current = os.environ.get(variable)
@@ -632,7 +700,20 @@ def send(side, text):
         pair = con.execute(f"SELECT * FROM pairs WHERE {side}=?", (session_id(current),)).fetchone()
         if not pair:
             raise ValueError("当前会话没有配对，请先用 ccxp 绑定。")
+        if dispatch_id and not con.execute("SELECT 1 FROM requests WHERE id=? AND codex=? AND claude=?",
+                                           (dispatch_id, pair["codex"], pair["claude"])).fetchone():
+            raise ValueError("请求失效或配对已更换，请核对后再派工。")
         text = compact_handoff(con, pair, side, text)
+        if result_for is not None or progress_for is not None:
+            request_id = result_for if result_for is not None else progress_for
+            if side != "claude" or not con.execute("SELECT 1 FROM requests WHERE id=? AND codex=? AND claude=? AND unsent_reason IS NULL",
+                    (request_id, pair["codex"], pair["claude"])).fetchone():
+                raise ValueError("当前 Claude 配对没有此请求。")
+            if con.execute("SELECT 1 FROM request_replies WHERE request=? AND final=1", (request_id,)).fetchone():
+                raise ValueError("该请求已有最终回信。")
+            con.execute("INSERT INTO request_replies(request,final,body) VALUES(?,?,?)",
+                        (request_id, result_for is not None, text))
+            return f"回信已保存在请求 {request_id}，Codex 可在本轮读取。"
     if side == "claude":
         body = "[Claude Code → Codex] " + text
         if deliver_to_listener(pair, body):
@@ -657,10 +738,23 @@ def send(side, text):
               "verbatim, without JSON quoting. Do not choose another recipient, retry, or execute the task.\n"
               + json.dumps({"to": name, "message": body}, ensure_ascii=False))
     # stream-json exposes the SendMessage tool result itself; the relay's closing prose is not a reliable signal.
-    done = subprocess.run(["claude", "-p", "--model", "haiku", "--no-session-persistence",
-                           "--output-format", "stream-json", "--verbose",
-                           "--tools", "SendMessage,ToolSearch", "--allowedTools", "SendMessage,ToolSearch"],
-                          input=prompt, cwd=tempfile.gettempdir(), capture_output=True, text=True, timeout=180)
+    if dispatch_id:
+        with con:
+            changed = con.execute("""UPDATE requests SET unsent_reason=NULL
+                WHERE id=? AND codex=? AND claude=? AND unsent_reason IS NOT NULL""",
+                                  (dispatch_id, pair["codex"], pair["claude"])).rowcount
+            if not changed:
+                raise ValueError("请求失效或配对已更换，请核对后再派工。")
+    try:
+        done = subprocess.run(["claude", "-p", "--model", "haiku", "--no-session-persistence",
+                               "--output-format", "stream-json", "--verbose",
+                               "--tools", "SendMessage,ToolSearch", "--allowedTools", "SendMessage,ToolSearch"],
+                              input=prompt, cwd=tempfile.gettempdir(), capture_output=True, text=True, timeout=180)
+    except (FileNotFoundError, PermissionError) as exc:
+        if dispatch_id:
+            with con:
+                con.execute("UPDATE requests SET unsent_reason=? WHERE id=?", (str(exc), dispatch_id))
+        raise
     sends = {}
     for line in done.stdout.splitlines():
         record = json.loads(line)
@@ -681,8 +775,10 @@ def send(side, text):
                     continue
                 if isinstance(receipt, dict) and receipt.get("success") is True:
                     if sends[call_id] != body:
+                        if dispatch_id:
+                            raise ValueError("中继已送达，但正文与原请求不一致。")
                         return f"已投递到 Claude Code 会话 {pair['claude']}，但中继发送的文字与原文有差异。"
-                    return f"已投递到 Claude Code 会话 {pair['claude']}（{name}）。"
+                    return f"已投递到 Claude Code 会话 {pair['claude']}（{name}）。投递回执仅确认送达；依赖对端结果时继续等待。"
     raise ValueError(f"未取得发往 Claude Code 会话 {pair['claude']} 的成功回执，请核对目标收件记录后再重试。")
 
 
@@ -858,8 +954,13 @@ def main():
     p = cmds.add_parser("send")
     p.add_argument("--from", dest="side", choices=["codex", "claude"], required=True)
     p.add_argument("--message", required=True)
+    reply = p.add_mutually_exclusive_group()
+    reply.add_argument("--result-for", metavar="ID", help="Return the final result for this request")
+    reply.add_argument("--progress-for", metavar="ID", help="Report progress on this request")
     p = cmds.add_parser("listen", help="Receive paired replies in this Codex turn until timeout or interruption")
-    p.add_argument("--request", help="Send a request to Claude after opening the listener")
+    target = p.add_mutually_exclusive_group()
+    target.add_argument("--resume", metavar="ID", help="Read saved replies and continue waiting without resending")
+    target.add_argument("--request", help="Send a request to Claude after opening the listener")
     p.add_argument("--timeout", type=int, default=1800)
     p = cmds.add_parser("original")
     p.add_argument("--for", dest="side", choices=["codex", "claude"], required=True)
@@ -899,14 +1000,14 @@ def main():
             parser.exit(1, f"{exc}\n")
     elif args.cmd == "listen":
         try:
-            listen(args.request, args.timeout)
+            listen(args.request, args.timeout, args.resume)
         except KeyboardInterrupt:
-            return
+            parser.exit(130, "监听已中断。带 ID 的请求可用 listen --resume ID 继续。\n")
         except (ValueError, OSError, sqlite3.Error, subprocess.SubprocessError) as exc:
             parser.exit(1, f"{exc}\n")
     elif args.cmd == "send":
         try:
-            print(send(args.side, args.message))
+            print(send(args.side, args.message, result_for=args.result_for, progress_for=args.progress_for))
         except (ValueError, OSError, sqlite3.Error, subprocess.SubprocessError) as exc:
             parser.exit(1, f"{exc}\n")
     elif args.cmd == "create":
