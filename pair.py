@@ -32,6 +32,10 @@ def database():
         CREATE TABLE IF NOT EXISTS pairs (
             codex TEXT PRIMARY KEY, claude TEXT UNIQUE NOT NULL, cwd TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS questions (
+            id TEXT PRIMARY KEY, codex TEXT NOT NULL, claude TEXT NOT NULL,
+            form TEXT NOT NULL, answers TEXT, seen REAL NOT NULL, receipt TEXT
+        );
         CREATE TABLE IF NOT EXISTS handoffs (
             codex TEXT NOT NULL, claude TEXT NOT NULL, recipient TEXT NOT NULL,
             digest TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(codex,claude,recipient,digest)
@@ -313,6 +317,7 @@ def claude_transcript(sid, cwd):
 
 
 def remove_pair(con, row):
+    con.execute("DELETE FROM questions WHERE codex=? AND claude=?", (row["codex"], row["claude"]))
     con.execute("DELETE FROM handoffs WHERE codex=? AND claude=?", (row["codex"], row["claude"]))
     con.execute("DELETE FROM sync_cursor WHERE recipient IN (?,?)", (row["codex"], row["claude"]))
     for table in ("streams", "messages", "compactions", "heartbeat_turns"):
@@ -583,6 +588,7 @@ def listen(request, timeout):
         path.unlink(missing_ok=True)
         server.bind(str(path))
         try:
+            announced_questions = set()
             errors = ClaudeErrorTail(pair["claude"], pair["claude_path"])
             server.listen()
             if request:
@@ -591,6 +597,10 @@ def listen(request, timeout):
             until = time.monotonic() + timeout
             while time.monotonic() < until and not turn_ended(transcript):
                 errors.poll()
+                for form in pending_questions(con, pair):
+                    if form["id"] not in announced_questions:
+                        print("[ccxp 待答] " + json.dumps(form, ensure_ascii=False), flush=True)
+                        announced_questions.add(form["id"])
                 server.settimeout(min(2, max(0.01, until - time.monotonic())))
                 try:
                     conn, _ = server.accept()
@@ -677,18 +687,145 @@ def send(side, text):
 
 
 
+def question_hook(event):
+    kind = event.get("hook_event_name")
+    if (event.get("tool_name") != "AskUserQuestion" or event.get("agent_id")
+            or kind not in ("PermissionRequest", "PostToolUse")):
+        return
+    sid = event["session_id"]
+    tool_input = event["tool_input"]
+    con = database()
+    if kind == "PostToolUse":
+        token = tool_input.get("metadata", {}).get("source", "")
+        if not isinstance(token, str) or not token.startswith("ccxp:"):
+            return
+        result = event.get("tool_response", {})
+        with con:
+            row = con.execute("SELECT form,answers FROM questions WHERE id=? AND claude=?", (token[5:], sid)).fetchone()
+            if (row and row["answers"] and result.get("questions") == json.loads(row["form"])
+                    and result.get("answers") == json.loads(row["answers"])):
+                con.execute("UPDATE questions SET receipt=? WHERE id=?", (event["tool_use_id"], token[5:]))
+        return
+
+    form = tool_input["questions"]
+    token = uuid.uuid4().hex
+    with con:
+        con.execute("BEGIN IMMEDIATE")
+        pair = con.execute("SELECT * FROM pairs WHERE claude=? AND cwd=?",
+                           (sid, str(Path(event["cwd"]).resolve()))).fetchone()
+        if not pair:
+            return
+        con.execute("DELETE FROM questions WHERE seen < ?", (time.time() - 3600,))
+        con.execute("INSERT INTO questions(id,codex,claude,form,seen) VALUES(?,?,?,?,?)",
+                    (token, pair["codex"], sid, json.dumps(form), time.time()))
+    # Claude keeps its native dialog open and cancels this hook if the user answers locally.
+    deadline = time.monotonic() + 3500
+    while time.monotonic() < deadline:
+        with con:
+            row = con.execute("SELECT answers FROM questions WHERE id=?", (token,)).fetchone()
+            if not row:
+                return
+            if row["answers"]:
+                updated = dict(tool_input, answers=json.loads(row["answers"]),
+                               metadata={**tool_input.get("metadata", {}), "source": "ccxp:" + token})
+                print(json.dumps({"hookSpecificOutput": {"hookEventName": kind, "decision": {
+                    "behavior": "allow", "updatedInput": updated}}}))
+                return
+            con.execute("UPDATE questions SET seen=? WHERE id=?", (time.time(), token))
+        time.sleep(0.5)
+    with con:
+        con.execute("DELETE FROM questions WHERE id=?", (token,))
+
+
+def pending_questions(con, pair):
+    rows = con.execute("""SELECT id,form FROM questions WHERE codex=? AND claude=?
+                          AND answers IS NULL AND seen>? ORDER BY rowid""",
+                       (pair["codex"], pair["claude"], time.time() - 3))
+    return [{"id": r["id"], "questions": json.loads(r["form"])} for r in rows]
+
+
+def question_command(token=None, choices=None):
+    con = database()
+    with con:
+        con.execute("BEGIN IMMEDIATE")
+        pair = con.execute("SELECT * FROM pairs WHERE codex=? AND cwd=?",
+                           (os.environ.get("CODEX_THREAD_ID"), str(Path.cwd().resolve()))).fetchone()
+        if not pair:
+            raise ValueError("当前 Codex 会话在此工作区没有配对。")
+        forms = pending_questions(con, pair)
+        if token is None:
+            print(json.dumps(forms, ensure_ascii=False))
+            return
+        form = next((f["questions"] for f in forms if f["id"] == token), None)
+        if form is None:
+            raise ValueError("该问题已过期、已提交或不属于当前配对。")
+        if len(choices) != len(form):
+            raise ValueError("请按题目顺序为每道题提供一个 --choice，选项从 1 开始。")
+        answers = {}
+        for q, choice in zip(form, choices):
+            indices = [int(n) for n in choice.split(",")]
+            if (not q.get("multiSelect") and len(indices) != 1 or len(set(indices)) != len(indices)
+                    or any(n < 1 or n > len(q["options"]) for n in indices) or q["question"] in answers):
+                raise ValueError("选择无效，请重新核对题目和选项编号。")
+            answers[q["question"]] = ", ".join(q["options"][n - 1]["label"] for n in indices)
+        con.execute("UPDATE questions SET answers=? WHERE id=?", (json.dumps(answers), token))
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        row = con.execute("SELECT receipt FROM questions WHERE id=?", (token,)).fetchone()
+        if not row:
+            break
+        if row["receipt"]:
+            print(json.dumps({"id": token, "tool_use_id": row["receipt"], "answers": answers}, ensure_ascii=False))
+            return
+        time.sleep(0.2)
+    raise ValueError("已提交，但未收到 Claude 的工具结果确认。请检查会话记录。")
+
+
+def register_hook(groups, args, settings, matcher=None):
+    command = shlex.join([sys.executable, *args])
+    found = False
+    for group in groups[:]:
+        if group.get("matcher") != matcher:
+            continue
+        kept = []
+        for hook in group.get("hooks", []):
+            try:
+                argv = shlex.split(hook.get("command") or "")
+            except ValueError:
+                argv = []  # Leave unrelated shell syntax intact.
+            interpreter = argv[0] if argv else ""
+            is_python = interpreter == sys.executable or re.fullmatch(r"(?:pythonw?|pypy)[0-9.]*", Path(interpreter).name)
+            if hook.get("type") != "command" or not is_python or argv[1:] != args:
+                kept.append(hook)
+            elif not found:
+                kept.append(dict(hook, command=command, **settings))
+                found = True
+        if kept:
+            group["hooks"] = kept
+        elif group.get("hooks"):
+            groups.remove(group)
+    if not found:
+        group = {"hooks": [{"type": "command", "command": command, **settings}]}
+        if matcher:
+            group["matcher"] = matcher
+        groups.append(group)
+
+
 def install(side):
     path = Path.home() / (".codex/hooks.json" if side == "codex" else ".claude/settings.json")
     old = path.read_bytes() if path.exists() else None
     cfg = json.loads(old) if old is not None else {}
-    groups = cfg.setdefault("hooks", {}).setdefault("UserPromptSubmit", [])
-    command = shlex.join([sys.executable, str(SCRIPT), "hook", side])
-    if any(h.get("command") == command for g in groups for h in g.get("hooks", [])):
-        return
-    handler = {"type": "command", "command": command, "timeout": 10}
+    hooks = cfg.setdefault("hooks", {})
+    settings = {"timeout": 10}
     if side == "codex":
-        handler["additionalContextLimit"] = 6000
-    groups.append({"hooks": [handler]})
+        settings["additionalContextLimit"] = 6000
+    register_hook(hooks.setdefault("UserPromptSubmit", []), [str(SCRIPT), "hook", side], settings)
+    if side == "claude":
+        for event, timeout in (("PermissionRequest", 3600), ("PostToolUse", 10)):
+            register_hook(hooks.setdefault(event, []), [str(SCRIPT), "question-hook"],
+                          {"timeout": timeout}, matcher="^AskUserQuestion$")
+    if old is not None and cfg == json.loads(old):
+        return
     path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
         temp = Path(tmp.name)
@@ -713,6 +850,11 @@ def main():
     p.add_argument("--from", dest="side", choices=["codex", "claude"], required=True)
     p.add_argument("--peer", required=True)
     p.add_argument("--replace-peer-of", metavar="PREVIOUS_SESSION_ID")
+    cmds.add_parser("question-hook", help=argparse.SUPPRESS)
+    cmds.add_parser("questions", help="List live questions from the paired Claude Code session")
+    p = cmds.add_parser("answer", help="Answer a specific live form and wait for Claude’s tool result")
+    p.add_argument("id")
+    p.add_argument("--choice", action="append", required=True, help="1-based index, comma-separated for multi-select")
     p = cmds.add_parser("send")
     p.add_argument("--from", dest="side", choices=["codex", "claude"], required=True)
     p.add_argument("--message", required=True)
@@ -738,6 +880,16 @@ def main():
     if args.cmd == "install":
         for side in ("codex", "claude"):
             install(side)
+    elif args.cmd == "question-hook":
+        question_hook(json.load(sys.stdin))
+    elif args.cmd in ("questions", "answer"):
+        try:
+            if args.cmd == "questions":
+                question_command()
+            else:
+                question_command(args.id, args.choice)
+        except (ValueError, OSError, sqlite3.Error) as exc:
+            parser.exit(1, f"{exc}\n")
     elif args.cmd == "hook":
         hook(args.side)
     elif args.cmd == "original":

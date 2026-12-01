@@ -72,8 +72,12 @@ Run these from the bound workspace using the path to your installed `pair.py`.
 | Task | Command |
 | --- | --- |
 | Ask Claude and receive replies in this Codex turn | `pair.py listen --request "Review the current diff"` |
+| List pending Claude choices from Codex (also shown by `listen`) | `pair.py questions` |
+| Submit the second option and wait for Claude’s tool receipt | `pair.py answer <form-id> --choice 2` |
 | Send a result from Claude | `pair.py send --from claude --message "Checks passed. No reply needed."` |
 | Read the five most recent peer entries from Codex | `pair.py history --peer-of codex --limit 5` |
 | Remove a pairing and its local index | `pair.py unlink <codex-thread-id>` |
+
+Each form accepts remote answers for up to 58 minutes and 20 seconds. After that, answer in the Claude Code terminal if the question is still open.
 
 Run the repository tests with `python3 -m unittest -v`. The reader uses the clients’ local JSONL transcript formats. After a client upgrade, a short round trip checks compatibility. [Skill instructions](SKILL.md) · [MIT license](LICENSE)

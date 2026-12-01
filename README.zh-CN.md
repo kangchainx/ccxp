@@ -65,6 +65,7 @@ python3 pair.py install
 
 绑定后，已交给两端协作的任务可由助手自行发送必要的交接和结论。也可以在 Claude Code 说「跟 Codex 说……」，或在 Codex 说「跟 Claude Code 说……」，当前模型会运行 `pair.py send --from 本端 --message '内容'`，把这句话作为新一轮消息投给对方，对方空闲时自动开始处理，需要回答时用同一条命令回话。
 
+- Claude 提问时，`pair.py listen` 会列出待答题目，也可用 `pair.py questions` 查询。用 `pair.py answer 表单ID --choice 2` 选择第二项并等待 Claude 的工具回执。升级后从安装目录再运行一次 `python3 pair.py install`，让新发起的题目进入答题通道。远程答题时限为 58 分 20 秒；超时后可在 Claude Code 终端回答仍在等待的题目。
 - 需要本轮使用 Claude 的回复时，Codex 运行 `pair.py listen --request "请评审……"`，监听就绪后才发出请求。已发送请求时直接运行 `pair.py listen`。Claude 沿用原来的发送命令；监听存续期间，同一配对的每条主动回信按到达顺序进入本轮工具输出。收到最终结论后结束监听。会话没有监听时仍走 `codex queue --resume`。这条通道不会移动桌面端已有的排队消息。
 - 发往 Claude Code 由一个临时的无界面 Claude 会话转交（Claude Code 只接收来自 Claude 会话的消息）。脚本用配对 UUID 在 `claude agents --json` 中查出目标的当前名称，自动名称同样可用。目标会话需要正在运行，每次转交消耗少量额度。
 - 投递的消息以 `[Claude Code → Codex]` 或 `[Codex → Claude Code]` 开头。
