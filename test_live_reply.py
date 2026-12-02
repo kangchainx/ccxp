@@ -21,8 +21,9 @@ class LiveReplyTest(unittest.TestCase):
             cid, aid, other_cid, other_aid = (str(uuid.uuid4()) for _ in range(4))
             with patch.object(pair, "ROOT", store), patch.object(pair, "DB", store / "pairs.sqlite3"):
                 with pair.database() as con:
-                    con.executemany("INSERT INTO pairs VALUES (?,?,?)",
-                                    [(cid, aid, os.getcwd()), (other_cid, other_aid, os.getcwd())])
+                    con.executemany("INSERT INTO pairs(host,host_kind,claude,cwd) VALUES (?,?,?,?)",
+                                    [(cid, "codex", aid, os.getcwd()),
+                                     (other_cid, "codex", other_aid, os.getcwd())])
                     con.execute("INSERT INTO streams(sid,path) VALUES (?,?)", (cid, str(transcript)))
             queue = base / "codex"
             queue.write_text("#!/bin/sh\necho 'Queued message'\n")

@@ -27,8 +27,9 @@ class QuestionTest(unittest.TestCase):
         self.con = pair.database()
         self.addCleanup(self.con.close)
         with self.con:
-            self.con.execute("INSERT INTO pairs VALUES (?,?,?)", ("codex", "claude", str(Path.cwd().resolve())))
-            self.con.execute("INSERT INTO questions VALUES (?,?,?,?,NULL,?,NULL)",
+            self.con.execute("INSERT INTO pairs(host,host_kind,claude,cwd) VALUES (?,?,?,?)",
+                             ("codex", "codex", "claude", str(Path.cwd().resolve())))
+            self.con.execute("INSERT INTO questions(id,host,claude,form,answers,seen,receipt) VALUES (?,?,?,?,NULL,?,NULL)",
                              ("current", "codex", "claude", json.dumps(self.form), time.time()))
 
     def test_invalid_choices_and_stale_ids_leave_live_question_open(self):
@@ -85,3 +86,15 @@ class InstallTest(unittest.TestCase):
                     self.assertEqual(len(handlers), 2)
                     self.assertTrue(handlers[0]["command"].startswith("'/new python/bin/python3' "))
                     self.assertEqual(handlers[1], unrelated)
+
+    def test_grok_install_writes_hooks_and_skill_link(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(Path, "home", return_value=Path(tmp)):
+            with patch.object(pair.sys, "executable", "/opt/bin/python3"):
+                pair.install("grok")
+            hooks = json.loads((Path(tmp) / ".cursor/hooks.json").read_text())
+            self.assertEqual(hooks["version"], 1)
+            for event in ("sessionStart", "beforeSubmitPrompt", "postToolUse", "stop"):
+                self.assertIn("hook grok", hooks["hooks"][event][0]["command"])
+            skill = Path(tmp) / ".cursor/skills/ccxp"
+            self.assertTrue(skill.is_symlink())
+            self.assertEqual(skill.resolve(), pair.SCRIPT.parent.resolve())

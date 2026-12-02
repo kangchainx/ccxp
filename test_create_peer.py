@@ -54,11 +54,15 @@ else:
                 args = [sys.executable, str(pair.SCRIPT), "create", "--from", side]
                 result = subprocess.run(args, cwd=cwd, env=env, capture_output=True, text=True, check=True)
                 binding = json.loads(result.stdout)
-                self.assertEqual(binding[side], current)
+                self.assertEqual(binding["host" if side == "codex" else "claude"], current)
+                if side == "codex":
+                    self.assertEqual(binding["codex"], current)
+                    self.assertEqual(binding["host_kind"], "codex")
                 self.assertEqual(binding["workspace"], str(cwd))
-                self.assertNotIn(binding["claude" if side == "codex" else "codex"], (cid, aid))
+                self.assertNotIn(binding["claude" if side == "codex" else "host"], (cid, aid))
                 failure = subprocess.run(args, cwd=cwd, env=dict(env, FAIL_START="1"), capture_output=True)
                 self.assertNotEqual(failure.returncode, 0)
+                column = "host" if side == "codex" else "claude"
                 with sqlite3.connect(cwd / "store/pairs.sqlite3") as db:
-                    self.assertEqual(db.execute(f"SELECT codex,claude FROM pairs WHERE {side}=?", (current,)).fetchone(),
-                                     (binding["codex"], binding["claude"]))
+                    self.assertEqual(db.execute(f"SELECT host,claude FROM pairs WHERE {column}=?", (current,)).fetchone(),
+                                     (binding["host"], binding["claude"]))

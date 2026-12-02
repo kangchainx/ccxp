@@ -29,7 +29,8 @@ class SyncStatusTests(unittest.TestCase):
                         CLAUDE_CODE_SESSION_ID=self.claude)
         with patch.multiple(pair, ROOT=self.root, DB=self.root / "pairs.sqlite3"):
             with pair.database() as con:
-                con.execute("INSERT INTO pairs VALUES (?,?,?)", (self.codex, self.claude, str(self.root)))
+                con.execute("INSERT INTO pairs(host,host_kind,claude,cwd) VALUES (?,?,?,?)",
+                            (self.codex, "codex", self.claude, str(self.root)))
                 for sid, path in [(self.codex, self.cx), (self.claude, self.cc)]:
                     pair.register_stream(con, sid, path)
 
@@ -115,7 +116,7 @@ class SyncStatusTests(unittest.TestCase):
     def test_request_wait_survives_progress_old_replies_and_timeout(self):
         request, old = uuid.uuid4().hex, uuid.uuid4().hex
         with sqlite3.connect(self.root / "pairs.sqlite3") as con:
-            con.executemany("INSERT INTO requests(id,codex,claude) VALUES (?,?,?)",
+            con.executemany("INSERT INTO requests(id,host,claude) VALUES (?,?,?)",
                             [(rid, self.codex, self.claude) for rid in (request, old)])
         self.cli("send", "--from", "claude", "--result-for", old, "--message", "stale result")
         self.cli("send", "--from", "claude", "--progress-for", request, "--message", "checking")
@@ -190,7 +191,7 @@ class SyncStatusTests(unittest.TestCase):
     def check_pair_change(self, change):
         rid = uuid.uuid4().hex
         with sqlite3.connect(self.root / "pairs.sqlite3") as con:
-            con.execute("INSERT INTO requests(id,codex,claude) VALUES(?,?,?)", (rid, self.codex, self.claude))
+            con.execute("INSERT INTO requests(id,host,claude) VALUES(?,?,?)", (rid, self.codex, self.claude))
         with subprocess.Popen([sys.executable, str(pair.SCRIPT), "listen", "--resume", rid],
                               env=self.env, cwd=self.root, text=True, stdout=subprocess.PIPE,
                               stderr=subprocess.PIPE) as listener:
@@ -208,10 +209,15 @@ class SyncStatusTests(unittest.TestCase):
         event = json.dumps(dict(hook_event_name="UserPromptSubmit", cwd=str(self.root),
                                 session_id=self.codex, transcript_path=str(self.cx)))
         for _ in range(2):
-            context = json.loads(self.cli("hook", "codex", data=event))["hookSpecificOutput"]["additionalContext"]
+            output = json.loads(self.cli("hook", "codex", data=event))
+            # Only Codex's own format: a second field would inject the same context twice.
+            self.assertEqual(set(output), {"hookSpecificOutput"})
+            context = output["hookSpecificOutput"]["additionalContext"]
             self.assertIn("listen --request", context)
             self.assertIn("listen --resume ID", context)
             self.assertIn("retest", context)
+            self.assertIn("keep this Codex turn open", context)
+            self.assertNotIn("Host is", context)
 
 
 if __name__ == "__main__":

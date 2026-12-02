@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Link one Codex thread with one Claude Code session on this Mac."""
+"""Link one Codex or Grok Build host session with one Claude Code session on this Mac."""
 import argparse
 from datetime import datetime, timezone
 import fcntl
@@ -22,6 +22,9 @@ ROOT = Path(os.environ.get("SESSION_PAIR_DIR", Path.home() / ".local/share/codex
 DB = ROOT / "pairs.sqlite3"
 SCRIPT = Path(__file__).resolve()
 HISTORY_BYTES = 9000
+HOST_KINDS = ("codex", "grok")
+SIDES = ("codex", "grok", "claude")
+HOST_LABELS = {"codex": "Codex", "grok": "Grok Build", "claude": "Claude Code"}
 
 
 def database():
@@ -30,22 +33,26 @@ def database():
     con.row_factory = sqlite3.Row
     con.executescript("""
         CREATE TABLE IF NOT EXISTS pairs (
-            codex TEXT PRIMARY KEY, claude TEXT UNIQUE NOT NULL, cwd TEXT NOT NULL
+            host TEXT PRIMARY KEY, host_kind TEXT NOT NULL CHECK(host_kind IN ('codex','grok')),
+            claude TEXT UNIQUE NOT NULL, cwd TEXT NOT NULL
         );
         CREATE TABLE IF NOT EXISTS requests (
-            id TEXT PRIMARY KEY, codex TEXT NOT NULL, claude TEXT NOT NULL
+            id TEXT PRIMARY KEY, host TEXT NOT NULL, claude TEXT NOT NULL
         );
         CREATE TABLE IF NOT EXISTS request_replies (
             seq INTEGER PRIMARY KEY, request TEXT NOT NULL, final INTEGER NOT NULL, body TEXT NOT NULL
         );
         CREATE INDEX IF NOT EXISTS replies_by_request ON request_replies(request,seq);
         CREATE TABLE IF NOT EXISTS questions (
-            id TEXT PRIMARY KEY, codex TEXT NOT NULL, claude TEXT NOT NULL,
+            id TEXT PRIMARY KEY, host TEXT NOT NULL, claude TEXT NOT NULL,
             form TEXT NOT NULL, answers TEXT, seen REAL NOT NULL, receipt TEXT
         );
         CREATE TABLE IF NOT EXISTS handoffs (
-            codex TEXT NOT NULL, claude TEXT NOT NULL, recipient TEXT NOT NULL,
-            digest TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(codex,claude,recipient,digest)
+            host TEXT NOT NULL, claude TEXT NOT NULL, recipient TEXT NOT NULL,
+            digest TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(host,claude,recipient,digest)
+        );
+        CREATE TABLE IF NOT EXISTS inbox (
+            seq INTEGER PRIMARY KEY, host TEXT NOT NULL, body TEXT NOT NULL, created REAL NOT NULL
         );
         CREATE TABLE IF NOT EXISTS streams (
             sid TEXT PRIMARY KEY, path TEXT NOT NULL, inode INTEGER, pos INTEGER DEFAULT 0
@@ -69,36 +76,121 @@ def database():
             );
         CREATE INDEX IF NOT EXISTS messages_sid_seq ON messages(sid, seq);
     """)
-    if con.execute("PRAGMA user_version").fetchone()[0] < 3:
+    version = con.execute("PRAGMA user_version").fetchone()[0]
+    if version < 4:
         with con:
             con.execute("BEGIN IMMEDIATE")
             version = con.execute("PRAGMA user_version").fetchone()[0]
-            if version == 0:
-                con.execute("UPDATE streams SET inode=NULL,pos=0 WHERE sid IN (SELECT claude FROM pairs)")
-            if version < 2:
-                # Replay native turn attribution lazily, including a turn still in progress.
-                con.execute("UPDATE streams SET inode=NULL,pos=0 WHERE sid IN (SELECT codex FROM pairs)")
-                # If a legacy log is offline, its indexed scheduler envelopes still need filtering.
-                rows = con.execute("""SELECT m.sid,m.identity,m.body,s.path FROM messages m
-                    JOIN pairs p ON p.codex=m.sid LEFT JOIN streams s ON s.sid=m.sid
-                    WHERE m.role='assistant' AND m.identity LIKE '%/reply' AND m.body LIKE '%<heartbeat>%'""")
-                for row in rows:
-                    if row["path"] and Path(row["path"]).is_file():
-                        continue
-                    if re.fullmatch(r"\s*<heartbeat>\s*<automation_id>[^<>]+</automation_id>\s*"
-                                    r"<decision>(?:DONT_NOTIFY|NOTIFY)</decision>\s*"
-                                    r"<message>.+?</message>\s*</heartbeat>\s*", row["body"], re.S):
-                        con.execute("INSERT OR IGNORE INTO heartbeat_turns VALUES (?,?)",
-                                    (row["sid"], row["identity"]))
-            if version < 3:
+            cols = {r["name"] for r in con.execute("PRAGMA table_info(pairs)")}
+            if version < 4 and "host" in cols and "codex" not in cols:
+                if version < 2:
+                    con.execute("UPDATE streams SET inode=NULL,pos=0 WHERE sid IN (SELECT host FROM pairs)")
+                    rows = con.execute("""SELECT m.sid,m.identity,m.body,s.path FROM messages m
+                        JOIN pairs p ON p.host=m.sid LEFT JOIN streams s ON s.sid=m.sid
+                        WHERE m.role='assistant' AND m.identity LIKE '%/reply' AND m.body LIKE '%<heartbeat>%'""")
+                    for row in rows:
+                        if row["path"] and Path(row["path"]).is_file():
+                            continue
+                        if re.fullmatch(r"\s*<heartbeat>\s*<automation_id>[^<>]+</automation_id>\s*"
+                                        r"<decision>(?:DONT_NOTIFY|NOTIFY)</decision>\s*"
+                                        r"<message>.+?</message>\s*</heartbeat>\s*", row["body"], re.S):
+                            con.execute("INSERT OR IGNORE INTO heartbeat_turns VALUES (?,?)",
+                                        (row["sid"], row["identity"]))
                 if "unsent_reason" not in {r["name"] for r in con.execute("PRAGMA table_info(requests)")}:
                     con.execute("ALTER TABLE requests ADD COLUMN unsent_reason TEXT")
-                con.execute("PRAGMA user_version=3")
+                con.execute("""CREATE TABLE IF NOT EXISTS inbox (
+                    seq INTEGER PRIMARY KEY, host TEXT NOT NULL, body TEXT NOT NULL, created REAL NOT NULL)""")
+                con.execute("PRAGMA user_version=4")
+            elif "codex" in cols:
+                if version == 0:
+                    con.execute("UPDATE streams SET inode=NULL,pos=0 WHERE sid IN (SELECT claude FROM pairs)")
+                if version < 2:
+                    con.execute("UPDATE streams SET inode=NULL,pos=0 WHERE sid IN (SELECT codex FROM pairs)")
+                    rows = con.execute("""SELECT m.sid,m.identity,m.body,s.path FROM messages m
+                        JOIN pairs p ON p.codex=m.sid LEFT JOIN streams s ON s.sid=m.sid
+                        WHERE m.role='assistant' AND m.identity LIKE '%/reply' AND m.body LIKE '%<heartbeat>%'""")
+                    for row in rows:
+                        if row["path"] and Path(row["path"]).is_file():
+                            continue
+                        if re.fullmatch(r"\s*<heartbeat>\s*<automation_id>[^<>]+</automation_id>\s*"
+                                        r"<decision>(?:DONT_NOTIFY|NOTIFY)</decision>\s*"
+                                        r"<message>.+?</message>\s*</heartbeat>\s*", row["body"], re.S):
+                            con.execute("INSERT OR IGNORE INTO heartbeat_turns VALUES (?,?)",
+                                        (row["sid"], row["identity"]))
+                if "unsent_reason" not in {r["name"] for r in con.execute("PRAGMA table_info(requests)")}:
+                    con.execute("ALTER TABLE requests ADD COLUMN unsent_reason TEXT")
+                con.executescript("""
+                    CREATE TABLE pairs_v4 (
+                        host TEXT PRIMARY KEY, host_kind TEXT NOT NULL CHECK(host_kind IN ('codex','grok')),
+                        claude TEXT UNIQUE NOT NULL, cwd TEXT NOT NULL
+                    );
+                    INSERT INTO pairs_v4(host,host_kind,claude,cwd) SELECT codex,'codex',claude,cwd FROM pairs;
+                    DROP TABLE pairs;
+                    ALTER TABLE pairs_v4 RENAME TO pairs;
+                """)
+                req_cols = {r["name"] for r in con.execute("PRAGMA table_info(requests)")}
+                if "codex" in req_cols and "host" not in req_cols:
+                    con.executescript("""
+                        CREATE TABLE requests_v4 (
+                            id TEXT PRIMARY KEY, host TEXT NOT NULL, claude TEXT NOT NULL, unsent_reason TEXT
+                        );
+                        INSERT INTO requests_v4(id,host,claude,unsent_reason)
+                            SELECT id,codex,claude,unsent_reason FROM requests;
+                        DROP TABLE requests;
+                        ALTER TABLE requests_v4 RENAME TO requests;
+                    """)
+                q_cols = {r["name"] for r in con.execute("PRAGMA table_info(questions)")}
+                if "codex" in q_cols and "host" not in q_cols:
+                    con.executescript("""
+                        CREATE TABLE questions_v4 (
+                            id TEXT PRIMARY KEY, host TEXT NOT NULL, claude TEXT NOT NULL,
+                            form TEXT NOT NULL, answers TEXT, seen REAL NOT NULL, receipt TEXT
+                        );
+                        INSERT INTO questions_v4 SELECT id,codex,claude,form,answers,seen,receipt FROM questions;
+                        DROP TABLE questions;
+                        ALTER TABLE questions_v4 RENAME TO questions;
+                    """)
+                h_cols = {r["name"] for r in con.execute("PRAGMA table_info(handoffs)")}
+                if "codex" in h_cols and "host" not in h_cols:
+                    con.executescript("""
+                        CREATE TABLE handoffs_v4 (
+                            host TEXT NOT NULL, claude TEXT NOT NULL, recipient TEXT NOT NULL,
+                            digest TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(host,claude,recipient,digest)
+                        );
+                        INSERT INTO handoffs_v4 SELECT codex,claude,recipient,digest,body FROM handoffs;
+                        DROP TABLE handoffs;
+                        ALTER TABLE handoffs_v4 RENAME TO handoffs;
+                    """)
+                con.execute("""CREATE TABLE IF NOT EXISTS inbox (
+                    seq INTEGER PRIMARY KEY, host TEXT NOT NULL, body TEXT NOT NULL, created REAL NOT NULL)""")
+                con.execute("PRAGMA user_version=4")
     return con
 
 
 def content(blocks):
     return "\n".join(b["text"] for b in blocks if b.get("type") == "text" and b.get("text"))
+
+
+def side_label(side):
+    return HOST_LABELS[side]
+
+
+def echo_tag(source, destination):
+    return f"[{side_label(source)} → {side_label(destination)}]"
+
+
+def env_for_side(side):
+    if side == "codex":
+        return "CODEX_THREAD_ID"
+    if side == "grok":
+        return "CCXP_HOST_ID"
+    return "CLAUDE_CODE_SESSION_ID"
+
+
+def current_side_id(side):
+    if side == "grok":
+        return os.environ.get("CCXP_HOST_ID") or os.environ.get("CURSOR_CONVERSATION_ID")
+    return os.environ.get(env_for_side(side))
 
 
 def visible(side, record):
@@ -112,6 +204,30 @@ def visible(side, record):
         if p.get("type") == "task_complete":
             return p["turn_id"] + "/reply", "assistant", p.get("last_agent_message")
         return
+    if side == "grok":
+        if record.get("type") == "turn_ended":
+            return
+        role = record.get("role")
+        message = record.get("message") or {}
+        blocks = message.get("content", [])
+        if role not in ("user", "assistant"):
+            return
+        if isinstance(blocks, list):
+            texts = []
+            for block in blocks:
+                if isinstance(block, dict) and block.get("type") == "text" and block.get("text"):
+                    texts.append(block["text"])
+                elif isinstance(block, dict) and block.get("type") == "tool_use":
+                    continue
+            value = "\n".join(texts)
+        elif isinstance(blocks, str):
+            value = blocks
+        else:
+            return
+        if not value.strip():
+            return
+        identity = record.get("uuid") or hashlib.sha256(value.encode()).hexdigest()
+        return identity, role, value
     if any(record.get(flag) for flag in (
         "isMeta", "isSidechain", "isCompactSummary", "isVisibleInTranscriptOnly",
         "isApiErrorMessage", "sourceToolAssistantUUID",
@@ -156,8 +272,6 @@ def collect(con, side, sid):
             try:
                 record = json.loads(line)
             except (json.JSONDecodeError, UnicodeDecodeError):
-                # A complete malformed line cannot improve on the next poll.
-                # Incomplete lines above remain unconsumed until the writer finishes.
                 print(f"Skipping invalid {side} transcript record at byte {end}", file=sys.stderr)
                 end = src.tell()
                 continue
@@ -192,88 +306,219 @@ def collect(con, side, sid):
         con.execute("UPDATE streams SET pos=?,inode=? WHERE sid=?", (end, st.st_ino, sid))
 
 
+def sync_header(con, pair, side, sid, peer, peer_id, force=False):
+    restore = con.execute("SELECT 1 FROM compactions WHERE sid=? AND announced=0", (sid,)).fetchone()
+    cursor = con.execute("SELECT last_seq FROM sync_cursor WHERE recipient=?", (sid,)).fetchone()
+    previous = cursor["last_seq"] if cursor else 0
+    latest = con.execute("SELECT max(seq) FROM messages WHERE sid=?", (peer_id,)).fetchone()[0] or 0
+    host_kind = pair["host_kind"]
+    if side == "claude" and cursor and latest <= previous and not restore and not force:
+        return None, latest, restore
+    if side in HOST_KINDS and cursor and latest <= previous and not restore and not force and side != "codex":
+        # Codex always refreshes waiting instructions; Grok only when there is new peer text.
+        if not force:
+            return None, latest, restore
+
+    # Skip deliveries that this side itself sent into the peer transcript.
+    if peer == "claude":
+        echo = echo_tag(host_kind, "claude")
+    else:
+        echo = echo_tag("claude", host_kind)
+    rows = con.execute("""SELECT seq,role,body FROM business_messages
+        WHERE sid=? AND seq>? AND NOT (role='user' AND substr(ltrim(body),1,?)=?)
+        ORDER BY seq DESC""", (peer_id, previous, len(echo), echo))
+    parts = []
+    remaining = HISTORY_BYTES
+    recover_through = None
+    for row in rows:
+        line = json.dumps(dict(row), ensure_ascii=False)
+        encoded = line.encode()
+        if len(encoded) + 1 > remaining:
+            if recover_through is None:
+                recover_through = row["seq"]
+            if remaining < 384:
+                break
+            body = row["body"].encode()
+            prefix_bytes, suffix_bytes = remaining // 5, remaining * 2 // 5
+            while True:
+                excerpt = (body[:prefix_bytes].decode(errors="ignore") + " […] " +
+                           body[-suffix_bytes:].decode(errors="ignore"))
+                line = json.dumps({"seq": row["seq"], "role": row["role"], "body": excerpt},
+                                  ensure_ascii=False)
+                encoded = line.encode()
+                if len(encoded) < remaining:
+                    break
+                prefix_bytes //= 2
+                suffix_bytes //= 2
+        parts.append(line)
+        remaining -= len(encoded) + 1
+
+    if not (side == "codex" or not cursor or parts or restore or force):
+        return None, latest, restore
+    command = shlex.join([sys.executable, str(SCRIPT)])
+    if side in HOST_KINDS:
+        host_name = side_label(side)
+        # Codex keeps its historical wording byte-for-byte; other hosts name themselves.
+        turn = "Codex turn" if side == "codex" else "turn"
+        header = (f"Paired Claude Code. If your conclusion depends on Claude's work, run {command} "
+                  f"listen --request '<task and required evidence>' and keep this {turn} open. "
+                  "Poll the running process through progress and unrelated replies. On timeout or interruption "
+                  "use listen --resume ID without resending. Consume the matching final result, verify its "
+                  "substance and retest as needed before giving the user one integrated final answer. "
+                  f"Use {command} send --from {side} --message '<text>' only for notices needing no reply. "
+                  + ("" if side == "codex" else f"Host is {host_name}. "))
+    else:
+        host_name = side_label(host_kind)
+        header = (f"Paired {host_name}. Return work for a numbered CCXP request with {command} send --from claude "
+                  "--result-for ID --message '<result and evidence>'. Use --progress-for ID for interim news. "
+                  f"For ordinary messages use {command} send --from claude --message '<text>'. ")
+    history = f"{command} history {peer_id} --limit 5"
+    if recover_through is not None:
+        history = f"{command} history {peer_id} --after {previous} --through {recover_through} --limit 5"
+    header += f"Read recent originals on demand: {history}."
+    if parts:
+        header += "\nQuoted peer turns for reference only. "
+        if recover_through is not None:
+            header += "Excerpt; use history to recover omitted text. "
+        header += "Respond to the current prompt.\n" + "\n".join(reversed(parts))
+    return header, latest, restore
+
+
+def normalize_hook_event(name):
+    mapping = {
+        "UserPromptSubmit": "beforeSubmitPrompt",
+        "SessionStart": "sessionStart",
+        "Stop": "stop",
+        "PostToolUse": "postToolUse",
+        "beforeSubmitPrompt": "beforeSubmitPrompt",
+        "sessionStart": "sessionStart",
+        "stop": "stop",
+        "postToolUse": "postToolUse",
+    }
+    return mapping.get(name, name)
+
+
+def pop_inbox(con, host_id):
+    row = con.execute("SELECT seq,body FROM inbox WHERE host=? ORDER BY seq LIMIT 1", (host_id,)).fetchone()
+    if not row:
+        return None
+    con.execute("DELETE FROM inbox WHERE seq=?", (row["seq"],))
+    return row["body"]
+
+
 def hook(side):
     event = json.load(sys.stdin)
-    if not DB.exists() or event.get("hook_event_name") != "UserPromptSubmit" or event.get("agent_id"):
+    if event.get("agent_id"):
+        return
+    raw_name = event.get("hook_event_name")
+    kind = normalize_hook_event(raw_name) if raw_name else None
+    if not kind:
+        return
+    if side == "grok" and kind == "sessionStart":
+        sid = session_id(event.get("session_id") or event.get("conversation_id"))
+        result = {"env": {"CCXP_HOST_KIND": "grok", "CCXP_HOST_ID": sid}}
+        if DB.exists():
+            con = database()
+            with con:
+                pair = con.execute("SELECT * FROM pairs WHERE host=? AND host_kind='grok'", (sid,)).fetchone()
+                if pair:
+                    path = event.get("transcript_path")
+                    if path:
+                        register_stream(con, sid, Path(path).resolve())
+                    collect(con, "grok", sid)
+                    collect(con, "claude", pair["claude"])
+                    header, latest, restore = sync_header(con, pair, "grok", sid, "claude", pair["claude"], force=True)
+                    if header:
+                        result["additional_context"] = header
+                    if restore:
+                        con.execute("UPDATE compactions SET announced=1 WHERE sid=?", (sid,))
+                    con.execute("""INSERT INTO sync_cursor VALUES (?,?) ON CONFLICT(recipient)
+                        DO UPDATE SET last_seq=excluded.last_seq""", (sid, latest))
+        print(json.dumps(result, ensure_ascii=False), flush=True)
+        return
+
+    if side == "grok" and kind == "stop":
+        if not DB.exists():
+            return
+        sid = session_id(event.get("conversation_id") or event.get("session_id") or current_side_id("grok") or "")
+        con = database()
+        with con:
+            pair = con.execute("SELECT * FROM pairs WHERE host=? AND host_kind='grok'", (sid,)).fetchone()
+            if not pair:
+                return
+            body = pop_inbox(con, sid)
+        if body:
+            print(json.dumps({"followup_message": body}, ensure_ascii=False), flush=True)
+        return
+
+    if side == "grok" and kind == "postToolUse":
+        if not DB.exists():
+            return
+        sid = session_id(event.get("conversation_id") or event.get("session_id") or current_side_id("grok") or "")
+        con = database()
+        with con:
+            con.execute("BEGIN IMMEDIATE")
+            pair = con.execute("SELECT * FROM pairs WHERE host=? AND host_kind='grok'", (sid,)).fetchone()
+            if not pair:
+                return
+            path = event.get("transcript_path")
+            if path:
+                register_stream(con, sid, Path(path).resolve())
+            collect(con, "grok", sid)
+            collect(con, "claude", pair["claude"])
+            parts = []
+            inbox_body = pop_inbox(con, sid)
+            if inbox_body:
+                parts.append(inbox_body)
+            header, latest, restore = sync_header(con, pair, "grok", sid, "claude", pair["claude"])
+            if header:
+                parts.append(header)
+            if not parts:
+                return
+            if restore:
+                con.execute("UPDATE compactions SET announced=1 WHERE sid=?", (sid,))
+            con.execute("""INSERT INTO sync_cursor VALUES (?,?) ON CONFLICT(recipient)
+                DO UPDATE SET last_seq=excluded.last_seq""", (sid, latest))
+            print(json.dumps({"additional_context": "\n\n".join(parts)}, ensure_ascii=False), flush=True)
+        return
+
+    # Prompt-submit sync for Codex, Claude, and Grok (Claude-compat or native).
+    if kind not in ("beforeSubmitPrompt",) and raw_name != "UserPromptSubmit":
+        return
+    if not DB.exists():
         return
     con = database()
-    sid = event["session_id"]
-    peer = "claude" if side == "codex" else "codex"
+    if side == "grok":
+        sid = session_id(event.get("session_id") or event.get("conversation_id") or "")
+    else:
+        sid = event["session_id"] if "session_id" in event else session_id(
+            event.get("conversation_id") or current_side_id(side) or "")
+    peer = "claude" if side in HOST_KINDS else None
     with con:
         con.execute("BEGIN IMMEDIATE")
-        pair = con.execute(f"SELECT * FROM pairs WHERE {side}=?", (sid,)).fetchone()
-        if not pair or Path(event["cwd"]).resolve() != Path(pair["cwd"]):
+        if side in HOST_KINDS:
+            pair = con.execute("SELECT * FROM pairs WHERE host=? AND host_kind=?", (sid, side)).fetchone()
+            peer_id = pair["claude"] if pair else None
+        else:
+            pair = con.execute("SELECT * FROM pairs WHERE claude=?", (sid,)).fetchone()
+            peer = pair["host_kind"] if pair else None
+            peer_id = pair["host"] if pair else None
+        cwd = event.get("cwd") or (event.get("workspace_roots") or [None])[0]
+        if not pair or (cwd and not in_paired_workspace(pair, cwd)):
             return
         path = event.get("transcript_path")
         if path:
             register_stream(con, sid, Path(path).resolve())
         collect(con, side, sid)
-        collect(con, peer, pair[peer])
-        restore = con.execute("SELECT 1 FROM compactions WHERE sid=? AND announced=0", (sid,)).fetchone()
-        peer_id = pair[peer]
-        cursor = con.execute("SELECT last_seq FROM sync_cursor WHERE recipient=?", (sid,)).fetchone()
-        previous = cursor["last_seq"] if cursor else 0
-        latest = con.execute("SELECT max(seq) FROM messages WHERE sid=?", (peer_id,)).fetchone()[0] or 0
-        if side != "codex" and cursor and latest <= previous and not restore:
-            return
-
-        # Only native turns from the peer are useful back here. In particular a
-        # queued Codex user message may contain this Claude session's own send.
-        echo = "[Claude Code → Codex]" if peer == "codex" else "[Codex → Claude Code]"
-        rows = con.execute("""SELECT seq,role,body FROM business_messages
-            WHERE sid=? AND seq>? AND NOT (role='user' AND substr(ltrim(body),1,?)=?)
-            ORDER BY seq DESC""", (peer_id, previous, len(echo), echo))
-        parts = []
-        remaining = HISTORY_BYTES
-        recover_through = None
-        for row in rows:
-            line = json.dumps(dict(row), ensure_ascii=False)
-            encoded = line.encode()
-            if len(encoded) + 1 > remaining:
-                if recover_through is None:
-                    recover_through = row["seq"]
-                if remaining < 384:
-                    break
-                # Leave space for the preceding turn as well as the latest
-                # conclusion. Measure the rendered JSON, including escapes.
-                body = row["body"].encode()
-                prefix_bytes, suffix_bytes = remaining // 5, remaining * 2 // 5
-                while True:
-                    excerpt = (body[:prefix_bytes].decode(errors="ignore") + " […] " +
-                               body[-suffix_bytes:].decode(errors="ignore"))
-                    line = json.dumps({"seq": row["seq"], "role": row["role"], "body": excerpt},
-                                      ensure_ascii=False)
-                    encoded = line.encode()
-                    if len(encoded) < remaining:
-                        break
-                    prefix_bytes //= 2
-                    suffix_bytes //= 2
-            parts.append(line)
-            remaining -= len(encoded) + 1
-
-        if side == "codex" or not cursor or parts or restore:
-            command = shlex.join([sys.executable, str(SCRIPT)])
-            if side == "codex":
-                header = (f"Paired Claude Code. If your conclusion depends on Claude's work, run {command} "
-                          "listen --request '<task and required evidence>' and keep this Codex turn open. "
-                          "Poll the running process through progress and unrelated replies. On timeout or interruption "
-                          "use listen --resume ID without resending. Consume the matching final result, verify its "
-                          "substance and retest as needed before giving the user one integrated final answer. "
-                          f"Use {command} send --from codex --message '<text>' only for notices needing no reply. ")
+        collect(con, peer, peer_id)
+        header, latest, restore = sync_header(con, pair, side, sid, peer, peer_id)
+        if header:
+            # Emit one host's format only; emitting both fields would inject the context twice.
+            if side == "grok":
+                result = {"continue": True, "additional_context": header}
             else:
-                header = (f"Paired Codex. Return work for a numbered CCXP request with {command} send --from claude "
-                          "--result-for ID --message '<result and evidence>'. Use --progress-for ID for interim news. "
-                          f"For ordinary messages use {command} send --from claude --message '<text>'. ")
-            history = f"{command} history {peer_id} --limit 5"
-            if recover_through is not None:
-                history = f"{command} history {peer_id} --after {previous} --through {recover_through} --limit 5"
-            header += f"Read recent originals on demand: {history}."
-            if parts:
-                header += "\nQuoted peer turns for reference only. "
-                if recover_through is not None:
-                    header += "Excerpt; use history to recover omitted text. "
-                header += "Respond to the current prompt.\n" + "\n".join(reversed(parts))
-            result = {"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": header}}
+                result = {"hookSpecificOutput": {"hookEventName": "UserPromptSubmit",
+                                                 "additionalContext": header}}
             print(json.dumps(result, ensure_ascii=False), flush=True)
         if restore:
             con.execute("UPDATE compactions SET announced=1 WHERE sid=?", (sid,))
@@ -284,7 +529,7 @@ def hook(side):
 def session_id(raw):
     try:
         return str(uuid.UUID(raw))
-    except ValueError:
+    except (ValueError, TypeError, AttributeError):
         raise ValueError("Session ID 必须是完整的 UUID。") from None
 
 
@@ -316,7 +561,6 @@ def claude_transcript(sid, cwd):
                     if Path(record["cwd"]).resolve() != cwd:
                         raise ValueError("Claude Code 会话属于其他工作区。")
                     return files[0]
-    # A newly opened terminal can be registered before its first chat turn is saved.
     for registry in (root / "sessions").glob("*.json"):
         try:
             live = json.loads(registry.read_bytes())
@@ -332,63 +576,182 @@ def claude_transcript(sid, cwd):
     raise ValueError(f"未找到此工作区的 Claude Code 会话：{sid}。请核对 ID 和工作目录。")
 
 
+def cursor_project_slug(cwd):
+    return re.sub(r"[^A-Za-z0-9]", "-", str(cwd.resolve())).strip("-")
+
+
+def grok_transcript(sid, cwd, hint=None, create=False):
+    if hint:
+        path = Path(hint).resolve()
+        if path.is_file():
+            return path
+    root = Path(os.environ.get("CURSOR_PROJECTS_DIR", Path.home() / ".cursor" / "projects"))
+    slug = cursor_project_slug(cwd)
+    direct = root / slug / "agent-transcripts" / sid / f"{sid}.jsonl"
+    if direct.is_file():
+        return direct
+    matches = list(root.glob(f"*/agent-transcripts/{sid}/{sid}.jsonl"))
+    if len(matches) == 1:
+        return matches[0]
+    if len(matches) > 1:
+        preferred = [p for p in matches if p.parts[-4] == slug]
+        if len(preferred) == 1:
+            return preferred[0]
+        raise ValueError(f"此 Grok Build 会话对应多份本机记录，无法唯一确认：{sid}")
+    if create:
+        # Allow binding a brand-new Grok Build conversation before the first turn is flushed.
+        direct.parent.mkdir(parents=True, exist_ok=True)
+        if not direct.exists():
+            direct.touch()
+        return direct
+    raise ValueError(f"未找到此工作区的 Grok Build 会话：{sid}。请核对 conversation ID。")
+
+
+def detect_host_kind(sid, cwd):
+    try:
+        codex_transcript(sid, cwd)
+        return "codex"
+    except ValueError:
+        pass
+    try:
+        grok_transcript(sid, cwd)
+        return "grok"
+    except ValueError:
+        pass
+    raise ValueError(f"无法识别对端宿主会话：{sid}。请提供 Codex thread ID 或 Grok Build conversation ID。")
+
+
+def host_transcript(kind, sid, cwd, hint=None):
+    if kind == "codex":
+        return codex_transcript(sid, cwd)
+    return grok_transcript(sid, cwd, hint, create=True)
+
+
+def in_paired_workspace(pair, cwd=None):
+    """A bound session can run commands in another worktree of its own repository."""
+    if not pair:
+        return False
+    cwd = Path(cwd or Path.cwd()).resolve()
+    bound = Path(pair["cwd"]).resolve()
+    if cwd == bound:
+        return True
+
+    def common_dir(path):
+        found = subprocess.run(["git", "-C", str(path), "rev-parse", "--git-common-dir"],
+                               capture_output=True, text=True,
+                               env={k: v for k, v in os.environ.items() if not k.startswith("GIT_")})
+        return (path / found.stdout.strip()).resolve() if found.returncode == 0 else None
+
+    common = common_dir(bound)
+    return common is not None and common_dir(cwd) == common
+
+
 def remove_pair(con, row):
-    con.execute("DELETE FROM request_replies WHERE request IN (SELECT id FROM requests WHERE codex=?)", (row["codex"],))
-    con.execute("DELETE FROM requests WHERE codex=?", (row["codex"],))
-    con.execute("DELETE FROM questions WHERE codex=? AND claude=?", (row["codex"], row["claude"]))
-    con.execute("DELETE FROM handoffs WHERE codex=? AND claude=?", (row["codex"], row["claude"]))
-    con.execute("DELETE FROM sync_cursor WHERE recipient IN (?,?)", (row["codex"], row["claude"]))
+    host = row["host"]
+    con.execute("DELETE FROM request_replies WHERE request IN (SELECT id FROM requests WHERE host=?)", (host,))
+    con.execute("DELETE FROM requests WHERE host=?", (host,))
+    con.execute("DELETE FROM questions WHERE host=? AND claude=?", (host, row["claude"]))
+    con.execute("DELETE FROM handoffs WHERE host=? AND claude=?", (host, row["claude"]))
+    con.execute("DELETE FROM inbox WHERE host=?", (host,))
+    con.execute("DELETE FROM sync_cursor WHERE recipient IN (?,?)", (host, row["claude"]))
     for table in ("streams", "messages", "compactions", "heartbeat_turns"):
-        con.execute(f"DELETE FROM {table} WHERE sid IN (?,?)", (row["codex"], row["claude"]))
-    con.execute("DELETE FROM pairs WHERE codex=?", (row["codex"],))
+        con.execute(f"DELETE FROM {table} WHERE sid IN (?,?)", (host, row["claude"]))
+    con.execute("DELETE FROM pairs WHERE host=?", (host,))
 
 
-def bind(side, other, cwd, replace_peer_of=None):
-    variable = "CODEX_THREAD_ID" if side == "codex" else "CLAUDE_CODE_SESSION_ID"
-    current = os.environ.get(variable)
-    if not current:
-        raise ValueError(f"当前客户端缺少 {variable}。请从该会话内调用 skill。")
-    current, other = session_id(current), session_id(other)
-    if current == other:
-        raise ValueError("两个客户端的 ID 相同，本地索引无法区分，请选择不同的会话。")
-    cid, aid = (current, other) if side == "codex" else (other, current)
+def bind_result(host_id, host_kind, claude_id, cwd):
+    payload = {"host": host_id, "host_kind": host_kind, "claude": claude_id, "workspace": str(cwd)}
+    if host_kind == "codex":
+        payload["codex"] = host_id
+    return payload
+
+
+def bind(side, other, cwd, replace_peer_of=None, peer_kind=None):
     cwd = cwd.resolve()
-    cpath = codex_transcript(cid, cwd)
-    apath = claude_transcript(aid, cwd)
-    peer = "claude" if side == "codex" else "codex"
+    if side in HOST_KINDS:
+        host_kind = side
+        current = current_side_id(side)
+        if not current:
+            raise ValueError(f"当前客户端缺少 {env_for_side(side)}。请从该会话内调用 skill。")
+        host_id, claude_id = session_id(current), session_id(other)
+        if host_id == claude_id:
+            raise ValueError("两个客户端的 ID 相同，本地索引无法区分，请选择不同的会话。")
+        hpath = host_transcript(host_kind, host_id, cwd)
+        apath = claude_transcript(claude_id, cwd)
+        peer = "claude"
+        current_key, other_key = "host", "claude"
+        current_id, other_id = host_id, claude_id
+    elif side == "claude":
+        current = current_side_id("claude")
+        if not current:
+            raise ValueError("当前客户端缺少 CLAUDE_CODE_SESSION_ID。请从该会话内调用 skill。")
+        claude_id, host_id = session_id(current), session_id(other)
+        if claude_id == host_id:
+            raise ValueError("两个客户端的 ID 相同，本地索引无法区分，请选择不同的会话。")
+        host_kind = peer_kind or detect_host_kind(host_id, cwd)
+        hpath = host_transcript(host_kind, host_id, cwd)
+        apath = claude_transcript(claude_id, cwd)
+        peer = "host"
+        current_key, other_key = "claude", "host"
+        current_id, other_id = claude_id, host_id
+    else:
+        raise ValueError(f"未知侧：{side}")
+
     with database() as con:
         con.execute("BEGIN IMMEDIATE")
-        if con.execute("SELECT 1 FROM pairs WHERE codex=? OR claude=?", (aid, cid)).fetchone():
+        if con.execute("SELECT 1 FROM pairs WHERE host=? OR claude=?", (claude_id, host_id)).fetchone():
             raise ValueError("该 ID 还被另一种客户端使用，无法唯一识别。")
-        target = con.execute(f"SELECT * FROM pairs WHERE {peer}=?", (other,)).fetchone()
-        if target and target[side] != current:
-            if target[side] != replace_peer_of:
-                raise ValueError(f"对方已绑定另一个 {side} 会话 {target[side]}。更换前需确认解除这一对。")
-            remove_pair(con, target)
-        own = con.execute(f"SELECT * FROM pairs WHERE {side}=?", (current,)).fetchone()
-        if own and own[peer] != other:
-            remove_pair(con, own)
-        con.execute("INSERT OR IGNORE INTO pairs VALUES (?,?,?)", (cid, aid, str(cwd)))
-        register_stream(con, cid, cpath)
+        target = con.execute(f"SELECT * FROM pairs WHERE {peer}=?", (other_id,)).fetchone()
+        if target:
+            mine = target["host"] if current_key == "host" else target["claude"]
+            if mine != current_id:
+                previous = mine
+                if previous != replace_peer_of:
+                    raise ValueError(f"对方已绑定另一个会话 {previous}。更换前需确认解除这一对。")
+                remove_pair(con, target)
+        own = con.execute(f"SELECT * FROM pairs WHERE {current_key}=?", (current_id,)).fetchone()
+        if own:
+            linked = own["claude"] if current_key == "host" else own["host"]
+            if linked != other_id:
+                remove_pair(con, own)
+        con.execute("INSERT OR IGNORE INTO pairs(host,host_kind,claude,cwd) VALUES (?,?,?,?)",
+                    (host_id, host_kind, claude_id, str(cwd)))
+        # Rebinding the same IDs should refresh host_kind/cwd.
+        con.execute("UPDATE pairs SET host_kind=?, cwd=? WHERE host=?", (host_kind, str(cwd), host_id))
+        register_stream(con, host_id, hpath)
         if apath:
-            register_stream(con, aid, apath)
-    print(json.dumps({"codex": cid, "claude": aid, "workspace": str(cwd)}, ensure_ascii=False))
+            register_stream(con, claude_id, apath)
+    print(json.dumps(bind_result(host_id, host_kind, claude_id, cwd), ensure_ascii=False))
 
 
 def create_peer(side, cwd):
-    variable = "CODEX_THREAD_ID" if side == "codex" else "CLAUDE_CODE_SESSION_ID"
-    current = os.environ.get(variable)
+    if side == "claude":
+        # Creating a brand-new Grok Build chat is not supported; Claude still creates Codex.
+        host_side = "codex"
+    elif side in HOST_KINDS:
+        host_side = side
+    else:
+        raise ValueError(f"未知侧：{side}")
+    if side == "grok" or (side in HOST_KINDS):
+        current = current_side_id(side)
+        variable = env_for_side(side)
+    else:
+        current = current_side_id("claude")
+        variable = "CLAUDE_CODE_SESSION_ID"
     if not current:
         raise ValueError(f"请从当前客户端调用，缺少 {variable}。")
-    validate = codex_transcript if side == "codex" else claude_transcript
-    validate(session_id(current), cwd)
+    if side in HOST_KINDS:
+        host_transcript(side, session_id(current), cwd)
+    else:
+        claude_transcript(session_id(current), cwd)
     child_env = os.environ.copy()
-    for key in ("CODEX_THREAD_ID", "CLAUDE_CODE_SESSION_ID"):
+    for key in ("CODEX_THREAD_ID", "CLAUDE_CODE_SESSION_ID", "CCXP_HOST_ID", "CURSOR_CONVERSATION_ID"):
         child_env.pop(key, None)
 
     peer = None
     prompt = "初始化 ccxp 配对会话。仅回复「就绪」，不调用工具，不修改文件。"
-    if side == "codex":
+    name = None
+    if side in HOST_KINDS:
         name = "ccxp-" + uuid.uuid4().hex
         args = ["claude", "--bg", "--name", name, prompt]
     else:
@@ -397,7 +760,7 @@ def create_peer(side, cwd):
         done = subprocess.run(args, env=child_env, cwd=cwd, stdin=subprocess.DEVNULL,
                               capture_output=True, text=True, timeout=120)
     except subprocess.TimeoutExpired as exc:
-        raise ValueError(f"对端启动超时。请先核对已创建的会话再重试。{name if side == 'codex' else ''}") from exc
+        raise ValueError(f"对端启动超时。请先核对已创建的会话再重试。{name or ''}") from exc
     if side == "claude":
         for line in done.stdout.splitlines():
             event = json.loads(line)
@@ -406,8 +769,7 @@ def create_peer(side, cwd):
                 break
     if done.returncode or (side == "claude" and not peer):
         raise ValueError(f"对端初始化未完成。{peer or ''} {done.stderr.strip()[-400:]}")
-    if side == "codex":
-        # Background startup can return before the target is registered for SendMessage.
+    if side in HOST_KINDS:
         for _ in range(30):
             result = subprocess.run(["claude", "agents", "--json"], cwd=cwd, env=child_env,
                                     capture_output=True, text=True, timeout=10)
@@ -419,14 +781,17 @@ def create_peer(side, cwd):
                     try:
                         claude_transcript(peer, cwd)
                     except ValueError:
-                        pass  # The transcript or live PID record may lag the CLI listing.
+                        pass
                     else:
                         break
             time.sleep(0.5)
         else:
             raise ValueError(f"Claude Code 尚未在当前工作区就绪。请核对 {name}（{peer or 'ID 待注册'}）再绑定。")
     try:
-        bind(side, peer, cwd)
+        if side in HOST_KINDS:
+            bind(side, peer, cwd)
+        else:
+            bind("claude", peer, cwd, peer_kind=host_side)
     except (ValueError, OSError, sqlite3.Error) as exc:
         raise ValueError(f"新会话 {peer} 已创建，绑定失败：{exc}") from exc
 
@@ -445,13 +810,12 @@ def compact_handoff(con, pair, side, text):
     raw = text.encode()
     if len(raw) <= HISTORY_BYTES:
         return text
-    peer = "claude" if side == "codex" else "codex"
+    peer = "claude" if side in HOST_KINDS else pair["host_kind"]
     digest = hashlib.sha256(raw).hexdigest()
+    recipient = pair["claude"] if peer == "claude" else pair["host"]
     con.execute("INSERT OR IGNORE INTO handoffs VALUES (?,?,?,?,?)",
-                (pair["codex"], pair["claude"], pair[peer], digest, text))
+                (pair["host"], pair["claude"], recipient, digest, text))
     if peer == "claude":
-        # The Claude relay is a model. Give it a short reference so it cannot
-        # accidentally paraphrase task constraints or reproduce lengthy logs.
         return f"Read the paired handoff excerpt now and act on it: {original_command(peer, digest)}"
     return handoff_excerpt(text, peer, digest)
 
@@ -466,11 +830,17 @@ def handoff_excerpt(text, peer, digest):
 
 
 def read_original(args):
-    variable = "CODEX_THREAD_ID" if args.side == "codex" else "CLAUDE_CODE_SESSION_ID"
-    row = database().execute(f"""SELECT h.body FROM handoffs h JOIN pairs p
-        ON p.codex=h.codex AND p.claude=h.claude WHERE p.{args.side}=? AND h.recipient=p.{args.side}
-        AND h.digest=? AND p.cwd=?""", (os.environ.get(variable), args.digest, str(Path.cwd().resolve()))).fetchone()
-    if not row:
+    variable = env_for_side(args.side)
+    current = current_side_id(args.side)
+    if args.side in HOST_KINDS:
+        row = database().execute("""SELECT h.body,p.cwd FROM handoffs h JOIN pairs p
+            ON p.host=h.host AND p.claude=h.claude WHERE p.host=? AND p.host_kind=? AND h.recipient=p.host
+            AND h.digest=?""", (current, args.side, args.digest)).fetchone()
+    else:
+        row = database().execute("""SELECT h.body,p.cwd FROM handoffs h JOIN pairs p
+            ON p.host=h.host AND p.claude=h.claude WHERE p.claude=? AND h.recipient=p.claude
+            AND h.digest=?""", (current, args.digest)).fetchone()
+    if not in_paired_workspace(row):
         raise ValueError("当前配对会话没有这份交接原文。")
     if args.start is None and args.end is None:
         print(handoff_excerpt(row["body"], args.side, args.digest))
@@ -484,8 +854,7 @@ def read_original(args):
 
 
 def reply_socket(pair):
-    # AF_UNIX has a short pathname limit on macOS.
-    name = hashlib.sha256((pair["codex"] + pair["claude"]).encode()).hexdigest()[:20]
+    name = hashlib.sha256((pair["host"] + pair["claude"]).encode()).hexdigest()[:20]
     return ROOT / (name + ".sock")
 
 
@@ -499,25 +868,30 @@ def deliver_to_listener(pair, body):
             sock.connect(str(path))
         except (FileNotFoundError, ConnectionRefusedError):
             return False
-        # Once sent, a lost acknowledgment is ambiguous: never queue a second copy.
         sock.sendall(json.dumps(body, ensure_ascii=False).encode() + b"\n")
         sock.shutdown(socket.SHUT_WR)
         receipt = sock.recv(1)
         if receipt == b"0":
-            return False  # The original turn ended before this message was consumed.
+            return False
         if receipt != b"1":
             raise ValueError("本轮监听没有确认收件。请核对当前轮输出后再决定是否重发。")
     return True
 
 
-def turn_ended(transcript):
-    # Read only new, complete records; an interrupted tool process may outlive its Codex turn.
+def turn_ended(transcript, host_kind="codex"):
     while True:
         pos = transcript.tell()
         line = transcript.readline()
         if not line.endswith(b"\n"):
             transcript.seek(pos)
             return False
+        if host_kind == "grok":
+            if b'"turn_ended"' not in line[:80]:
+                continue
+            record = json.loads(line)
+            if record.get("type") == "turn_ended":
+                return True
+            continue
         if b'"event_msg"' not in line[:160]:
             continue
         record = json.loads(line)
@@ -552,7 +926,7 @@ class ClaudeErrorTail:
         try:
             src = self.path.open("rb")
         except OSError:
-            return  # A missing status source must not disable the reply socket.
+            return
         with src:
             st = os.fstat(src.fileno())
             if st.st_ino != self.inode or st.st_size < self.pos:
@@ -586,28 +960,45 @@ class ClaudeErrorTail:
 
 
 def check_request(con, request_id, pair):
-    row = con.execute("""SELECT r.unsent_reason FROM requests r JOIN pairs p USING(codex,claude)
-                         WHERE r.id=? AND r.codex=? AND r.claude=?""",
-                      (request_id, pair["codex"], pair["claude"])).fetchone()
+    row = con.execute("""SELECT r.unsent_reason FROM requests r JOIN pairs p USING(host,claude)
+                         WHERE r.id=? AND r.host=? AND r.claude=?""",
+                      (request_id, pair["host"], pair["claude"])).fetchone()
     if not row:
         raise ValueError("请求已失效或不属于当前配对，请核对是否已解绑或换绑。")
     if row["unsent_reason"]:
         raise ValueError(f"请求未发送：{row['unsent_reason']}")
 
 
+def resolve_host_pair(con, require_stream=False):
+    if os.environ.get("CODEX_THREAD_ID"):
+        kind, hid = "codex", os.environ["CODEX_THREAD_ID"]
+    elif current_side_id("grok"):
+        kind, hid = "grok", current_side_id("grok")
+    else:
+        raise ValueError("请从已配对的 Codex 或 Grok Build 会话开始。缺少宿主会话 ID。")
+    if require_stream:
+        pair = con.execute("""SELECT p.*,s.path,c.path AS claude_path FROM pairs p JOIN streams s ON s.sid=p.host
+            LEFT JOIN streams c ON c.sid=p.claude WHERE p.host=? AND p.host_kind=?""",
+                           (hid, kind)).fetchone()
+    else:
+        pair = con.execute("""SELECT p.*,s.path,c.path AS claude_path FROM pairs p
+            LEFT JOIN streams s ON s.sid=p.host
+            LEFT JOIN streams c ON c.sid=p.claude WHERE p.host=? AND p.host_kind=?""",
+                           (hid, kind)).fetchone()
+    return kind, hid, pair
+
+
 def listen(request, timeout, resume=None):
-    cid = os.environ.get("CODEX_THREAD_ID")
     with database() as con:
-        pair = con.execute("""SELECT p.*,s.path,c.path AS claude_path FROM pairs p JOIN streams s ON s.sid=p.codex
-            LEFT JOIN streams c ON c.sid=p.claude WHERE p.codex=?""",
-                           (cid,)).fetchone()
-    if not pair or Path(pair["cwd"]).resolve() != Path.cwd().resolve():
-        raise ValueError("请从已配对的 Codex 会话和工作区开始监听。")
+        host_kind, hid, pair = resolve_host_pair(con, require_stream=True)
+    if not in_paired_workspace(pair):
+        raise ValueError("请从已配对的宿主会话和工作区开始监听。")
     if timeout < 1:
         raise ValueError("监听时长必须为正数。")
     path = reply_socket(pair)
-    # Reserve the name while reclaiming a socket left behind by an interrupted turn.
-    with open(pair["path"], "rb") as transcript, path.with_suffix(".lock").open("a") as lock, socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
+    stream_path = pair["path"]
+    Path(stream_path).touch(exist_ok=True)
+    with open(stream_path, "rb") as transcript, path.with_suffix(".lock").open("a") as lock, socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
         transcript.seek(0, os.SEEK_END)
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -625,9 +1016,9 @@ def listen(request, timeout, resume=None):
                     raise ValueError("请求不能为空。")
                 request_id = uuid.uuid4().hex
                 with con:
-                    inserted = con.execute("""INSERT INTO requests(id,codex,claude,unsent_reason)
-                        SELECT ?,codex,claude,? FROM pairs WHERE codex=? AND claude=?""",
-                                           (request_id, "中继尚未启动。", cid, pair["claude"])).rowcount
+                    inserted = con.execute("""INSERT INTO requests(id,host,claude,unsent_reason)
+                        SELECT ?,host,claude,? FROM pairs WHERE host=? AND claude=?""",
+                                           (request_id, "中继尚未启动。", hid, pair["claude"])).rowcount
                     if not inserted:
                         raise ValueError("配对已更换，请核对后再派工。")
                 print(f"[ccxp 请求 {request_id}] 请保留此 ID，以便核对投递状态和回信。", flush=True)
@@ -636,7 +1027,7 @@ def listen(request, timeout, resume=None):
                                f"--message '<update>'. When the requested work is finished, return the actual result "
                                f"and evidence using {cli} --result-for {request_id} --message '<result>'.")
                 try:
-                    receipt = send("codex", instruction + "\n\n" + request, dispatch_id=request_id)
+                    receipt = send(host_kind, instruction + "\n\n" + request, dispatch_id=request_id)
                 except (ValueError, OSError, sqlite3.Error, subprocess.SubprocessError) as exc:
                     with con:
                         con.execute("UPDATE requests SET unsent_reason=? WHERE id=? AND unsent_reason IS NOT NULL",
@@ -649,7 +1040,7 @@ def listen(request, timeout, resume=None):
             print("本轮正在接收 Claude Code 回信。", flush=True)
             until = time.monotonic() + timeout
             last_seq = 0
-            while time.monotonic() < until and not turn_ended(transcript):
+            while time.monotonic() < until and not turn_ended(transcript, host_kind):
                 if request_id:
                     check_request(con, request_id, pair)
                     for reply in con.execute("SELECT * FROM request_replies WHERE request=? AND seq>? ORDER BY seq",
@@ -673,7 +1064,7 @@ def listen(request, timeout, resume=None):
                     conn.settimeout(10)
                     with conn.makefile("rb") as stream:
                         message = json.loads(stream.readline(65536))
-                    if turn_ended(transcript):
+                    if turn_ended(transcript, host_kind):
                         conn.sendall(b"0")
                         break
                     print(("[ccxp 其他消息] " if request_id else "") + message, flush=True)
@@ -687,43 +1078,54 @@ def listen(request, timeout, resume=None):
             path.unlink(missing_ok=True)
 
 
+def enqueue_inbox(con, host_id, body):
+    con.execute("INSERT INTO inbox(host,body,created) VALUES (?,?,?)", (host_id, body, time.time()))
+
+
 def send(side, text, *, result_for=None, progress_for=None, dispatch_id=None):
-    """Deliver text into the paired session as a new turn, the way Claude Code sessions message each other."""
-    variable = "CODEX_THREAD_ID" if side == "codex" else "CLAUDE_CODE_SESSION_ID"
-    current = os.environ.get(variable)
+    """Deliver text into the paired session as a new turn."""
+    current = current_side_id(side)
     if not current:
-        raise ValueError(f"当前客户端缺少 {variable}。请从该会话内调用。")
+        raise ValueError(f"当前客户端缺少 {env_for_side(side)}。请从该会话内调用。")
     if not text.strip():
         raise ValueError("消息不能为空。")
     with database() as con:
         con.execute("BEGIN IMMEDIATE")
-        pair = con.execute(f"SELECT * FROM pairs WHERE {side}=?", (session_id(current),)).fetchone()
+        if side in HOST_KINDS:
+            pair = con.execute("SELECT * FROM pairs WHERE host=? AND host_kind=?",
+                               (session_id(current), side)).fetchone()
+        else:
+            pair = con.execute("SELECT * FROM pairs WHERE claude=?", (session_id(current),)).fetchone()
         if not pair:
             raise ValueError("当前会话没有配对，请先用 ccxp 绑定。")
-        if dispatch_id and not con.execute("SELECT 1 FROM requests WHERE id=? AND codex=? AND claude=?",
-                                           (dispatch_id, pair["codex"], pair["claude"])).fetchone():
+        if dispatch_id and not con.execute("SELECT 1 FROM requests WHERE id=? AND host=? AND claude=?",
+                                           (dispatch_id, pair["host"], pair["claude"])).fetchone():
             raise ValueError("请求失效或配对已更换，请核对后再派工。")
         text = compact_handoff(con, pair, side, text)
         if result_for is not None or progress_for is not None:
             request_id = result_for if result_for is not None else progress_for
-            if side != "claude" or not con.execute("SELECT 1 FROM requests WHERE id=? AND codex=? AND claude=? AND unsent_reason IS NULL",
-                    (request_id, pair["codex"], pair["claude"])).fetchone():
+            if side != "claude" or not con.execute(
+                    "SELECT 1 FROM requests WHERE id=? AND host=? AND claude=? AND unsent_reason IS NULL",
+                    (request_id, pair["host"], pair["claude"])).fetchone():
                 raise ValueError("当前 Claude 配对没有此请求。")
             if con.execute("SELECT 1 FROM request_replies WHERE request=? AND final=1", (request_id,)).fetchone():
                 raise ValueError("该请求已有最终回信。")
             con.execute("INSERT INTO request_replies(request,final,body) VALUES(?,?,?)",
                         (request_id, result_for is not None, text))
-            return f"回信已保存在请求 {request_id}，Codex 可在本轮读取。"
+            return f"回信已保存在请求 {request_id}，宿主可在本轮读取。"
     if side == "claude":
-        body = "[Claude Code → Codex] " + text
+        body = echo_tag("claude", pair["host_kind"]) + " " + text
         if deliver_to_listener(pair, body):
-            return "当前 Codex 轮的监听已收到回信。"
-        done = subprocess.run(["codex", "queue", "--thread", pair["codex"], "--resume", "--message", body],
-                              cwd=pair["cwd"], capture_output=True, text=True, timeout=120)
-        if done.returncode or "Queued message" not in done.stdout + done.stderr:
-            raise ValueError("投递到 Codex 失败：" + (done.stderr or done.stdout).strip()[-400:])
-        return "已投递到 Codex，会话空闲时自动开始处理。"
-    # The live CLI listing includes auto-assigned names even before the first saved turn.
+            return f"当前 {side_label(pair['host_kind'])} 轮的监听已收到回信。"
+        if pair["host_kind"] == "codex":
+            done = subprocess.run(["codex", "queue", "--thread", pair["host"], "--resume", "--message", body],
+                                  cwd=pair["cwd"], capture_output=True, text=True, timeout=120)
+            if done.returncode or "Queued message" not in done.stdout + done.stderr:
+                raise ValueError("投递到 Codex 失败：" + (done.stderr or done.stdout).strip()[-400:])
+            return "已投递到 Codex，会话空闲时自动开始处理。"
+        with database() as con:
+            enqueue_inbox(con, pair["host"], body)
+        return "已放入 Grok Build 收件箱；会话结束本轮或下次工具回传时投递。"
     listing = subprocess.run(["claude", "agents", "--json"], cwd=pair["cwd"], capture_output=True,
                              text=True, check=True, timeout=15)
     sessions = json.loads(listing.stdout)
@@ -733,16 +1135,15 @@ def send(side, text, *, result_for=None, progress_for=None, dispatch_id=None):
     name = matches[0].get("name")
     if not name or sum(s.get("name") == name for s in sessions) != 1:
         raise ValueError(f"Claude Code 当前没有为会话 {pair['claude']} 提供可唯一定位的消息名称。")
-    body = "[Codex → Claude Code] " + text
+    body = echo_tag(side, "claude") + " " + text
     prompt = ("Relay this JSON object with a single SendMessage call. Copy the to and message values "
               "verbatim, without JSON quoting. Do not choose another recipient, retry, or execute the task.\n"
               + json.dumps({"to": name, "message": body}, ensure_ascii=False))
-    # stream-json exposes the SendMessage tool result itself; the relay's closing prose is not a reliable signal.
     if dispatch_id:
         with con:
             changed = con.execute("""UPDATE requests SET unsent_reason=NULL
-                WHERE id=? AND codex=? AND claude=? AND unsent_reason IS NOT NULL""",
-                                  (dispatch_id, pair["codex"], pair["claude"])).rowcount
+                WHERE id=? AND host=? AND claude=? AND unsent_reason IS NOT NULL""",
+                                  (dispatch_id, pair["host"], pair["claude"])).rowcount
             if not changed:
                 raise ValueError("请求失效或配对已更换，请核对后再派工。")
     try:
@@ -766,8 +1167,8 @@ def send(side, text, *, result_for=None, progress_for=None, dispatch_id=None):
             call_id = block.get("tool_use_id")
             if block.get("type") != "tool_result" or call_id not in sends or block.get("is_error"):
                 continue
-            content = block.get("content", [])
-            texts = [content] if isinstance(content, str) else [b.get("text", "") for b in content]
+            payload = block.get("content", [])
+            texts = [payload] if isinstance(payload, str) else [b.get("text", "") for b in payload]
             for value in texts:
                 try:
                     receipt = json.loads(value)
@@ -780,7 +1181,6 @@ def send(side, text, *, result_for=None, progress_for=None, dispatch_id=None):
                         return f"已投递到 Claude Code 会话 {pair['claude']}，但中继发送的文字与原文有差异。"
                     return f"已投递到 Claude Code 会话 {pair['claude']}（{name}）。投递回执仅确认送达；依赖对端结果时继续等待。"
     raise ValueError(f"未取得发往 Claude Code 会话 {pair['claude']} 的成功回执，请核对目标收件记录后再重试。")
-
 
 
 def question_hook(event):
@@ -807,14 +1207,12 @@ def question_hook(event):
     token = uuid.uuid4().hex
     with con:
         con.execute("BEGIN IMMEDIATE")
-        pair = con.execute("SELECT * FROM pairs WHERE claude=? AND cwd=?",
-                           (sid, str(Path(event["cwd"]).resolve()))).fetchone()
-        if not pair:
+        pair = con.execute("SELECT * FROM pairs WHERE claude=?", (sid,)).fetchone()
+        if not in_paired_workspace(pair, event["cwd"]):
             return
         con.execute("DELETE FROM questions WHERE seen < ?", (time.time() - 3600,))
-        con.execute("INSERT INTO questions(id,codex,claude,form,seen) VALUES(?,?,?,?,?)",
-                    (token, pair["codex"], sid, json.dumps(form), time.time()))
-    # Claude keeps its native dialog open and cancels this hook if the user answers locally.
+        con.execute("INSERT INTO questions(id,host,claude,form,seen) VALUES(?,?,?,?,?)",
+                    (token, pair["host"], sid, json.dumps(form), time.time()))
     deadline = time.monotonic() + 3500
     while time.monotonic() < deadline:
         with con:
@@ -834,9 +1232,9 @@ def question_hook(event):
 
 
 def pending_questions(con, pair):
-    rows = con.execute("""SELECT id,form FROM questions WHERE codex=? AND claude=?
+    rows = con.execute("""SELECT id,form FROM questions WHERE host=? AND claude=?
                           AND answers IS NULL AND seen>? ORDER BY rowid""",
-                       (pair["codex"], pair["claude"], time.time() - 3))
+                       (pair["host"], pair["claude"], time.time() - 3))
     return [{"id": r["id"], "questions": json.loads(r["form"])} for r in rows]
 
 
@@ -844,10 +1242,9 @@ def question_command(token=None, choices=None):
     con = database()
     with con:
         con.execute("BEGIN IMMEDIATE")
-        pair = con.execute("SELECT * FROM pairs WHERE codex=? AND cwd=?",
-                           (os.environ.get("CODEX_THREAD_ID"), str(Path.cwd().resolve()))).fetchone()
-        if not pair:
-            raise ValueError("当前 Codex 会话在此工作区没有配对。")
+        _, _, pair = resolve_host_pair(con)
+        if not in_paired_workspace(pair):
+            raise ValueError("当前宿主会话在此工作区没有配对。")
         forms = pending_questions(con, pair)
         if token is None:
             print(json.dumps(forms, ensure_ascii=False))
@@ -888,7 +1285,7 @@ def register_hook(groups, args, settings, matcher=None):
             try:
                 argv = shlex.split(hook.get("command") or "")
             except ValueError:
-                argv = []  # Leave unrelated shell syntax intact.
+                argv = []
             interpreter = argv[0] if argv else ""
             is_python = interpreter == sys.executable or re.fullmatch(r"(?:pythonw?|pypy)[0-9.]*", Path(interpreter).name)
             if hook.get("type") != "command" or not is_python or argv[1:] != args:
@@ -907,7 +1304,74 @@ def register_hook(groups, args, settings, matcher=None):
         groups.append(group)
 
 
+def register_cursor_hook(hooks, event, args, settings):
+    command = shlex.join([sys.executable, *args])
+    entries = hooks.setdefault(event, [])
+    found = False
+    kept = []
+    for hook in entries:
+        try:
+            argv = shlex.split(hook.get("command") or "")
+        except ValueError:
+            argv = []
+        interpreter = argv[0] if argv else ""
+        is_python = interpreter == sys.executable or re.fullmatch(r"(?:pythonw?|pypy)[0-9.]*", Path(interpreter).name)
+        if not is_python or argv[1:] != args:
+            kept.append(hook)
+        elif not found:
+            kept.append({**hook, "command": command, **settings})
+            found = True
+    if not found:
+        kept.append({"command": command, **settings})
+    hooks[event] = kept
+
+
+def install_skill_link():
+    skills = Path.home() / ".cursor" / "skills" / "ccxp"
+    skills.parent.mkdir(parents=True, exist_ok=True)
+    target = SCRIPT.parent
+    if skills.is_symlink() or skills.exists():
+        if skills.resolve() == target.resolve():
+            return
+        if skills.is_symlink() or skills.is_file():
+            skills.unlink()
+        else:
+            raise RuntimeError(f"{skills} 已存在且不是指向本仓库的软链，请手动处理后再安装。")
+    skills.symlink_to(target)
+
+
+def install_grok():
+    install_skill_link()
+    path = Path.home() / ".cursor" / "hooks.json"
+    old = path.read_bytes() if path.exists() else None
+    cfg = json.loads(old) if old is not None else {}
+    cfg["version"] = 1
+    hooks = cfg.setdefault("hooks", {})
+    settings = {"timeout": 10}
+    args = [str(SCRIPT), "hook", "grok"]
+    for event, timeout in (("sessionStart", 10), ("beforeSubmitPrompt", 10),
+                           ("postToolUse", 10), ("stop", 10)):
+        register_cursor_hook(hooks, event, args, {**settings, "timeout": timeout})
+    if old is not None and cfg == json.loads(old):
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
+        temp = Path(tmp.name)
+        tmp.write((json.dumps(cfg, ensure_ascii=False, indent=2) + "\n").encode())
+    try:
+        if old is not None:
+            temp.chmod(path.stat().st_mode & 0o777)
+        if (path.read_bytes() if path.exists() else None) != old:
+            raise RuntimeError(f"{path} changed during installation; retry.")
+        temp.replace(path)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
 def install(side):
+    if side == "grok":
+        install_grok()
+        return
     path = Path.home() / (".codex/hooks.json" if side == "codex" else ".claude/settings.json")
     old = path.read_bytes() if path.exists() else None
     cfg = json.loads(old) if old is not None else {}
@@ -941,10 +1405,11 @@ def main():
     cmds = parser.add_subparsers(dest="cmd", required=True)
     cmds.add_parser("install")
     p = cmds.add_parser("create", help="Start a new peer in this workspace and pair it")
-    p.add_argument("--from", dest="side", choices=["codex", "claude"], required=True)
+    p.add_argument("--from", dest="side", choices=list(SIDES), required=True)
     p = cmds.add_parser("bind")
-    p.add_argument("--from", dest="side", choices=["codex", "claude"], required=True)
+    p.add_argument("--from", dest="side", choices=list(SIDES), required=True)
     p.add_argument("--peer", required=True)
+    p.add_argument("--peer-kind", choices=list(HOST_KINDS), help="When binding from Claude, host kind if known")
     p.add_argument("--replace-peer-of", metavar="PREVIOUS_SESSION_ID")
     cmds.add_parser("question-hook", help=argparse.SUPPRESS)
     cmds.add_parser("questions", help="List live questions from the paired Claude Code session")
@@ -952,34 +1417,34 @@ def main():
     p.add_argument("id")
     p.add_argument("--choice", action="append", required=True, help="1-based index, comma-separated for multi-select")
     p = cmds.add_parser("send")
-    p.add_argument("--from", dest="side", choices=["codex", "claude"], required=True)
+    p.add_argument("--from", dest="side", choices=list(SIDES), required=True)
     p.add_argument("--message", required=True)
     reply = p.add_mutually_exclusive_group()
     reply.add_argument("--result-for", metavar="ID", help="Return the final result for this request")
     reply.add_argument("--progress-for", metavar="ID", help="Report progress on this request")
-    p = cmds.add_parser("listen", help="Receive paired replies in this Codex turn until timeout or interruption")
+    p = cmds.add_parser("listen", help="Receive paired replies in this host turn until timeout or interruption")
     target = p.add_mutually_exclusive_group()
     target.add_argument("--resume", metavar="ID", help="Read saved replies and continue waiting without resending")
     target.add_argument("--request", help="Send a request to Claude after opening the listener")
     p.add_argument("--timeout", type=int, default=1800)
     p = cmds.add_parser("original")
-    p.add_argument("--for", dest="side", choices=["codex", "claude"], required=True)
+    p.add_argument("--for", dest="side", choices=list(SIDES), required=True)
     p.add_argument("digest")
     p.add_argument("--start", type=int)
     p.add_argument("--end", type=int)
-    cmds.add_parser("hook").add_argument("side", choices=["codex", "claude"])
-    cmds.add_parser("open-claude").add_argument("codex_id")
+    cmds.add_parser("hook").add_argument("side", choices=list(SIDES))
+    cmds.add_parser("open-claude").add_argument("host_id")
     p = cmds.add_parser("history")
     target = p.add_mutually_exclusive_group(required=True)
     target.add_argument("sid", nargs="?")
-    target.add_argument("--peer-of", choices=["codex", "claude"], help="Read the current session's peer")
+    target.add_argument("--peer-of", choices=list(SIDES), help="Read the current session's peer")
     p.add_argument("--after", type=int, default=0, help="Exclusive sequence number")
     p.add_argument("--through", type=int, help="Inclusive sequence number")
     p.add_argument("--limit", type=int, help="Return the last N matches in chronological order")
-    cmds.add_parser("unlink").add_argument("codex_id")
+    cmds.add_parser("unlink").add_argument("host_id")
     args = parser.parse_args()
     if args.cmd == "install":
-        for side in ("codex", "claude"):
+        for side in ("codex", "claude", "grok"):
             install(side)
     elif args.cmd == "question-hook":
         question_hook(json.load(sys.stdin))
@@ -1017,7 +1482,7 @@ def main():
             parser.exit(1, f"{exc}\n")
     elif args.cmd == "bind":
         try:
-            bind(args.side, args.peer, Path.cwd(), args.replace_peer_of)
+            bind(args.side, args.peer, Path.cwd(), args.replace_peer_of, getattr(args, "peer_kind", None))
         except (ValueError, OSError, sqlite3.Error) as exc:
             parser.exit(1, f"{exc}\n")
     else:
@@ -1025,19 +1490,26 @@ def main():
         if args.cmd == "history":
             if args.peer_of:
                 side = args.peer_of
-                variable = "CODEX_THREAD_ID" if side == "codex" else "CLAUDE_CODE_SESSION_ID"
-                pair = con.execute(f"SELECT * FROM pairs WHERE {side}=?", (os.environ.get(variable),)).fetchone()
-                if not pair or Path(pair["cwd"]).resolve() != Path.cwd().resolve():
-                    parser.error("No paired session in this workspace")
-                args.sid = pair["claude" if side == "codex" else "codex"]
-            r = con.execute("SELECT * FROM pairs WHERE codex=? OR claude=?", (args.sid, args.sid)).fetchone()
+                if side in HOST_KINDS:
+                    pair = con.execute("SELECT * FROM pairs WHERE host=? AND host_kind=?",
+                                       (current_side_id(side), side)).fetchone()
+                    if not in_paired_workspace(pair):
+                        parser.error("No paired session in this workspace")
+                    args.sid = pair["claude"]
+                else:
+                    pair = con.execute("SELECT * FROM pairs WHERE claude=?",
+                                       (current_side_id("claude"),)).fetchone()
+                    if not in_paired_workspace(pair):
+                        parser.error("No paired session in this workspace")
+                    args.sid = pair["host"]
+            r = con.execute("SELECT * FROM pairs WHERE host=? OR claude=?", (args.sid, args.sid)).fetchone()
             if not r:
                 parser.error("No such paired session")
+            side = r["host_kind"] if r["host"] == args.sid else "claude"
             with con:
-                collect(con, "codex" if r["codex"] == args.sid else "claude", args.sid)
+                collect(con, side, args.sid)
             if args.limit is not None and args.limit < 1:
                 parser.error("--limit must be positive")
-            # Keep the original unfiltered history format for existing callers.
             if args.limit is None and args.through is None and not args.after:
                 rows = con.execute("SELECT role,body FROM business_messages WHERE sid=? ORDER BY seq", (args.sid,))
             else:
@@ -1048,7 +1520,7 @@ def main():
             for row in rows:
                 print(json.dumps(dict(row), ensure_ascii=False))
             return
-        row = con.execute("SELECT * FROM pairs WHERE codex=?", (args.codex_id,)).fetchone()
+        row = con.execute("SELECT * FROM pairs WHERE host=?", (args.host_id,)).fetchone()
         if not row:
             parser.error("No such paired thread")
         if args.cmd == "unlink":

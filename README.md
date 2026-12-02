@@ -1,9 +1,9 @@
 <h1 align="center">ccxp</h1>
-<h3 align="center">Pair Codex and Claude Code in one workspace.</h3>
+<h3 align="center">Pair Codex or Grok Build with Claude Code in one workspace.</h3>
 
 <p align="center"><img src="media/hero.jpg" alt="ccxp: Codex, a browser game and Claude Code side by side on a Mac desktop" width="960" /></p>
 
-<p align="center">Bring Claude Code’s review into the Codex turn you’re already in. Pair two sessions in the same workspace. Either one can ask the other for help, send back a finding, and keep working.</p>
+<p align="center">Bring Claude Code’s review into the Codex or Grok Build turn you’re already in. Pair a host session with Claude Code in the same workspace. Either side can ask for help, send back a finding, and keep working. Grok Bot uses the same path when it drives Grok Build internally.</p>
 
 <p align="center">
   <a href="#try-your-first-handoff"><strong>Get started</strong></a> &nbsp;·&nbsp;
@@ -35,20 +35,23 @@ The two clients keep their own windows and chat histories.
 
 ## Try your first handoff
 
-On the same Mac, sign in to both Codex CLI and Claude Code. Use Python 3.9 or later. Clone to a directory you intend to keep, then register the skill in each client.
+On the same Mac, install Python 3.9+, Claude Code, and the host client you want (Codex CLI and/or Grok Build). Sign in, clone to a directory you intend to keep, then register the skill.
 
 ```sh
 git clone https://github.com/kangchainx/ccxp.git
 cd ccxp
-mkdir -p "$HOME/.codex/skills" "$HOME/.claude/skills"
+mkdir -p "$HOME/.codex/skills" "$HOME/.claude/skills" "$HOME/.cursor/skills"
 ln -s "$PWD" "$HOME/.codex/skills/ccxp"
 ln -s "$PWD" "$HOME/.claude/skills/ccxp"
+ln -s "$PWD" "$HOME/.cursor/skills/ccxp"
 python3 pair.py install
 ```
 
-1. In Codex, open `/hooks` and trust the entry ending in `pair.py hook codex`.
-2. In your project, type `$ccxp` in Codex or `/ccxp` in Claude Code. Choose **create a new session** or **bind an existing session** in the same working directory. If you already know the peer’s full session ID, pass it directly.
-3. Try requesting a review in Codex:
+`pair.py install` registers Codex/Claude hooks, writes `~/.cursor/hooks.json` for Grok Build (`sessionStart`, `beforeSubmitPrompt`, `postToolUse`, `stop`), and ensures the `~/.cursor/skills/ccxp` symlink.
+
+1. In Codex, open `/hooks` and trust the entry ending in `pair.py hook codex`. Keep Grok Build Third-Party Imports enabled (or rely on native `~/.cursor/hooks.json`).
+2. In your project, invoke ccxp from Codex, Grok Build, or `/ccxp` in Claude Code. The skill detects the host first. Choose **create a new session** or **bind an existing session** in the same working directory. Claude → Grok Build only supports binding an existing conversation ID.
+3. Try requesting a review from Codex or Grok Build:
 
    > Ask Claude Code to review my current diff for one edge case. Wait for its finding, add a regression test if needed, and show me the result.
 
@@ -58,9 +61,10 @@ The target Claude Code session must be running to receive a handoff. Rebinding c
 
 | When | What happens |
 | --- | --- |
-| You submit a normal prompt | The hook adds newly available user messages and final replies from the peer. Codex also receives the waiting instructions on paired turns with no new peer text. |
-| Codex needs a reply in its current turn | `listen --request` opens the listener before sending. Claude sends progress with `--progress-for ID` and the result with `--result-for ID`. Codex consumes the matching result and verifies it before concluding. Use `listen --resume ID` after a timeout to read saved replies without resending. |
-| An active handoff exceeds 9,000 UTF-8 bytes | Codex receives an excerpt. Claude receives a short reference and reads the excerpt locally. Either peer can retrieve omitted text by page when the task needs it. |
+| You submit a normal prompt | The hook adds newly available user messages and final replies from the peer. Codex also receives waiting instructions on paired turns with no new peer text. |
+| The host needs a reply in its current turn | `listen --request` opens the listener before sending. Claude sends progress with `--progress-for ID` and the result with `--result-for ID`. The host consumes the matching result and verifies it before concluding. Use `listen --resume ID` after a timeout to read saved replies without resending. |
+| Delivery to an idle host | Codex uses `codex queue`. Grok Build stores an inbox row and delivers it via `stop` follow-up or later hook context. |
+| An active handoff exceeds 9,000 UTF-8 bytes | The host receives an excerpt. Claude receives a short reference and reads the excerpt locally. Either peer can retrieve omitted text by page when the task needs it. |
 | A client compacts its context | The next prompt receives a one-time reminder with the send and history commands. |
 
 The local SQLite store lives at `~/.local/share/codex-claude-pair/pairs.sqlite3`. Synced text enters the other client’s model context. Sending to Claude uses a temporary headless Claude relay and consumes usage. Images, tool output, and private reasoning are excluded from automatic history sync.
@@ -71,12 +75,12 @@ Run these from the bound workspace using the path to your installed `pair.py`.
 
 | Task | Command |
 | --- | --- |
-| Ask Claude and receive replies in this Codex turn | `pair.py listen --request "Review the current diff"` |
-| List pending Claude choices from Codex (also shown by `listen`) | `pair.py questions` |
+| Ask Claude and receive replies in this host turn | `pair.py listen --request "Review the current diff"` |
+| List pending Claude choices from the host (also shown by `listen`) | `pair.py questions` |
 | Submit the second option and wait for Claude’s tool receipt | `pair.py answer <form-id> --choice 2` |
 | Return the requested result from Claude | `pair.py send --from claude --result-for ID --message "Checks passed: …"` |
-| Read the five most recent peer entries from Codex | `pair.py history --peer-of codex --limit 5` |
-| Remove a pairing and its local index | `pair.py unlink <codex-thread-id>` |
+| Read the five most recent peer entries from Codex / Grok | `pair.py history --peer-of codex --limit 5` or `--peer-of grok` |
+| Remove a pairing and its local index | `pair.py unlink <host-session-id>` |
 
 Each form accepts remote answers for up to 58 minutes and 20 seconds. After that, answer in the Claude Code terminal if the question is still open.
 
