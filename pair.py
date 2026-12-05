@@ -39,6 +39,9 @@ def database():
         CREATE TABLE IF NOT EXISTS requests (
             id TEXT PRIMARY KEY, host TEXT NOT NULL, claude TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS request_turns (
+            host TEXT PRIMARY KEY, root TEXT NOT NULL, path TEXT NOT NULL, offset INTEGER NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS supplements (
             child TEXT PRIMARY KEY, parent TEXT NOT NULL
         );
@@ -625,6 +628,7 @@ def in_paired_workspace(pair, cwd=None):
 
 def remove_pair(con, row):
     host = row["host"]
+    con.execute("DELETE FROM request_turns WHERE host=?", (host,))
     con.execute("DELETE FROM supplements WHERE parent IN (SELECT id FROM requests WHERE host=?)", (host,))
     con.execute("DELETE FROM request_replies WHERE request IN (SELECT id FROM requests WHERE host=?)", (host,))
     con.execute("DELETE FROM requests WHERE host=?", (host,))
@@ -968,6 +972,24 @@ def resolve_host_pair(con, require_stream=False):
     return kind, hid, pair
 
 
+def track_request_turn(con, pair, root):
+    if pair["path"]:
+        offset = Path(pair["path"]).stat().st_size
+        con.execute("INSERT OR REPLACE INTO request_turns VALUES(?,?,?,?)",
+                    (pair["host"], root, pair["path"], offset))
+
+
+def current_turn_root(con, pair):
+    row = con.execute("SELECT * FROM request_turns WHERE host=?", (pair["host"],)).fetchone()
+    if row:
+        with open(row["path"], "rb") as transcript:
+            transcript.seek(row["offset"])
+            if not turn_ended(transcript, pair["host_kind"]):
+                return row["root"]
+        con.execute("DELETE FROM request_turns WHERE host=?", (pair["host"],))
+    return None
+
+
 def dispatch_request(con, pair, request, parent=None):
     if not request.strip():
         raise ValueError("请求不能为空。")
@@ -988,6 +1010,7 @@ def dispatch_request(con, pair, request, parent=None):
             raise ValueError("配对已更换，请核对后再派工。")
         if parent is not None:
             con.execute("INSERT INTO supplements(child,parent) VALUES(?,?)", (request_id, parent))
+        track_request_turn(con, pair, parent or request_id)
     print(f"[ccxp 请求 {request_id}] 请保留此 ID，以便核对投递状态和回信。", flush=True)
     args = [sys.executable, str(SCRIPT), "send", "--from", "claude"]
     if "SESSION_PAIR_DIR" in os.environ:
@@ -1078,7 +1101,9 @@ def listen(request, timeout, resume=None):
                 request_id = dispatch_request(con, pair, request)
             elif resume is not None:
                 request_id = main_request_id(con, resume)
-                check_request(con, request_id, pair)
+                with con:
+                    check_request(con, request_id, pair)
+                    track_request_turn(con, pair, request_id)
             print("本轮正在接收 Claude Code 回信。", flush=True)
             until = time.monotonic() + timeout
             last_seq = 0
@@ -1160,8 +1185,9 @@ def send(side, text, *, result_for=None, progress_for=None, dispatch_id=None, no
                 (r.unsent_reason IS NULL OR r.unsent_reason='中继尚未启动。') AND NOT EXISTS
                 (SELECT 1 FROM request_replies WHERE request=r.id AND final=1)
                 ORDER BY r.rowid DESC LIMIT 1""", (pair["host"], pair["claude"])).fetchone()
-            if active:
-                raise ValueError(f"有待答请求。影响结论的证据请用 supplement {active['root']} --message 内容；"
+            root = current_turn_root(con, pair) or (active["root"] if active else None)
+            if root:
+                raise ValueError(f"本轮有关联请求。影响结论的证据请用 supplement {root} --message 内容；"
                                  "单纯告知请用 send --notify。此消息尚未发送。")
         # Keep evidence and reply IDs verbatim across the model-based relay.
         is_supplement = dispatch_id and con.execute("SELECT 1 FROM supplements WHERE child=?",

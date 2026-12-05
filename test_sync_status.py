@@ -229,6 +229,21 @@ class SyncStatusTests(unittest.TestCase):
         for text in ("baseline", "first correction", "second correction"):
             self.assertIn(text, replay)
 
+    def test_result_does_not_end_host_turn_guard(self):
+        self.stub_claude([])
+        root = uuid.uuid4().hex
+        with sqlite3.connect(self.root / "pairs.sqlite3") as con:
+            con.execute("INSERT INTO requests(id,host,claude) VALUES (?,?,?)", (root, self.codex, self.claude))
+        self.cli("send", "--from", "claude", "--result-for", root, "--message", "baseline")
+        self.cli("listen", "--resume", root)
+        def send(*flags):
+            return subprocess.run([sys.executable, str(pair.SCRIPT), "send", "--from", "codex", *flags,
+                                   "--message", "more"], cwd=self.root, env=self.env, capture_output=True, text=True)
+        self.assertIn("supplement " + root, send().stderr)
+        self.assertIn("唯一定位", send("--notify").stderr)  # passed the guard and attempted delivery
+        self.event("task_complete", "first")
+        self.assertIn("唯一定位", send().stderr)
+
     def test_late_supplement_reopens_completed_main_and_reports_offline(self):
         root = uuid.uuid4().hex
         with sqlite3.connect(self.root / "pairs.sqlite3") as con:
