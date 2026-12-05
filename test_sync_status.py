@@ -266,6 +266,38 @@ class SyncStatusTests(unittest.TestCase):
         self.assertIn("受阻", blocked.stderr)
         self.assertIn("离线", self.cli("status", root))
 
+        # Bring the peer online. The relay observes the stored original via the same digest.
+        sessions = [dict(sessionId=self.claude, name="peer", cwd=str(self.root))]
+        with patch.multiple(pair, ROOT=self.root, DB=self.root / "pairs.sqlite3"), patch.dict(os.environ, self.env):
+            with pair.database() as con:
+                bound = con.execute("SELECT * FROM pairs").fetchone()
+                expected = pair.echo_tag("codex", "claude") + " " + pair.compact_handoff(
+                    con, bound, "codex", original.rstrip("\n"), reference=True)
+        records = [{"message": {"content": [{"type": "tool_use", "name": "SendMessage", "id": "call",
+                    "input": {"to": "peer", "message": expected}}]}},
+                   {"message": {"content": [{"type": "tool_result", "tool_use_id": "call",
+                    "content": '{"success": true}'}]}}]
+        self.stub_claude(sessions, records)
+        self.assertIn(child, self.cli("retry-supplement", child))
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.cli("retry-supplement", child)
+        self.cli("send", "--from", "claude", "--result-for", child, "--message", "recovered")
+        self.assertIn("recovered", self.cli("listen", "--resume", root))
+        with sqlite3.connect(self.root / "pairs.sqlite3") as con:
+            self.assertEqual(con.execute("SELECT COUNT(*) FROM requests").fetchone()[0], 2)
+
+    def test_missing_supplement_receipt_cannot_be_retried(self):
+        root = uuid.uuid4().hex
+        with sqlite3.connect(self.root / "pairs.sqlite3") as con:
+            con.execute("INSERT INTO requests(id,host,claude) VALUES (?,?,?)", (root, self.codex, self.claude))
+        self.stub_claude([dict(sessionId=self.claude, name="peer", cwd=str(self.root))])
+        with self.assertRaises(subprocess.CalledProcessError) as dispatch:
+            self.cli("supplement", root, "--message", "please check")
+        child = dispatch.exception.output.split("]")[0].split()[-1]
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.cli("retry-supplement", child)
+        self.cli("send", "--from", "claude", "--result-for", child, "--message", "received")
+
     def test_codex_receives_wait_instructions_without_new_peer_text(self):
         event = json.dumps(dict(hook_event_name="UserPromptSubmit", cwd=str(self.root),
                                 session_id=self.codex, transcript_path=str(self.cx)))

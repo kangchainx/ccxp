@@ -1022,8 +1022,13 @@ def dispatch_request(con, pair, request, parent=None):
     if parent:
         instruction += (f" This supplements main request {parent}. Judge the new evidence explicitly, "
                         "state whether the conclusion changes, and return the reasoning under the supplement ID.")
+    deliver_request(con, pair, request_id, parent, instruction + "\n\n" + request)
+    return request_id
+
+
+def deliver_request(con, pair, request_id, parent, body):
     try:
-        receipt = send(pair["host_kind"], instruction + "\n\n" + request, dispatch_id=request_id)
+        receipt = send(pair["host_kind"], body, dispatch_id=request_id)
     except (ValueError, OSError, sqlite3.Error, subprocess.SubprocessError) as exc:
         with con:
             con.execute("UPDATE requests SET unsent_reason=? WHERE id=? AND unsent_reason IS NOT NULL",
@@ -1031,7 +1036,6 @@ def dispatch_request(con, pair, request, parent=None):
         check_request(con, request_id, pair)
         raise ValueError(f"{exc} 请核对对端收件内容和请求 ID，确认后用 listen --resume {parent or request_id} 读取回信。") from exc
     print(receipt, flush=True)
-    return request_id
 
 
 def main_request_id(con, request_id):
@@ -1053,6 +1057,27 @@ def supplement(parent, message):
             raise ValueError("请从已配对宿主的工作区添加补充。")
         child = dispatch_request(con, pair, message, parent)
     print(f"收尾前核对结果中包含补充 {child} 的实质判断。若缺少，运行 listen --resume {parent}。")
+
+
+def retry_supplement(child):
+    with database() as con:
+        con.execute("BEGIN IMMEDIATE")
+        _, _, pair = resolve_host_pair(con)
+        if not in_paired_workspace(pair):
+            raise ValueError("请从配对工作区恢复补充。")
+        row = con.execute("""SELECT s.parent,r.unsent_reason FROM supplements s JOIN requests r ON r.id=s.child
+            WHERE s.child=? AND r.host=? AND r.claude=?""", (child, pair["host"], pair["claude"])).fetchone()
+        if not row or not row["unsent_reason"] or row["unsent_reason"] == "中继尚未启动。":
+            raise ValueError("仅可重试当前配对中已确认未发送的补充。")
+        prefix = f"CCXP request {child}. Report progress using "
+        originals = con.execute("""SELECT body FROM handoffs WHERE host=? AND claude=? AND recipient=?
+            AND substr(body,1,?)=?""", (pair["host"], pair["claude"], pair["claude"], len(prefix), prefix)).fetchall()
+        if len(originals) != 1:
+            raise ValueError("未找到唯一的补充原文，无法安全重试。")
+        con.execute("UPDATE requests SET unsent_reason='中继尚未启动。' WHERE id=?", (child,))
+        track_request_turn(con, pair, row["parent"])
+    deliver_request(con, pair, child, row["parent"], originals[0]["body"])
+    print(f"已沿用补充 ID {child}；用 listen --resume {row['parent']} 核对结果。")
 
 
 def request_status(root):
@@ -1127,7 +1152,7 @@ def listen(request, timeout, resume=None):
                         return
                     for row in group:
                         if row["unsent_reason"] and row["unsent_reason"] != "中继尚未启动。":
-                            raise ValueError(f"请求 {row['id']} 未发送：{row['unsent_reason']}。本次结论仍受阻。")
+                            raise ValueError(f"请求 {row['id']} 未发送：{row['unsent_reason']}。恢复后可用 retry-supplement {row['id']}。本次结论仍受阻。")
                 errors.poll()
                 for form in pending_questions(con, pair):
                     if form["id"] not in announced_questions:
@@ -1517,6 +1542,7 @@ def main():
     p = cmds.add_parser("supplement", help="Attach evidence requiring a separate judgment to a main request")
     p.add_argument("parent")
     p.add_argument("--message", required=True)
+    cmds.add_parser("retry-supplement", help="Retry a confirmed unsent supplement by its original ID").add_argument("child")
     cmds.add_parser("status", help="Inspect required replies and live peer status").add_argument("root")
     p = cmds.add_parser("listen", help="Receive paired replies in this host turn until timeout or interruption")
     target = p.add_mutually_exclusive_group()
@@ -1559,10 +1585,12 @@ def main():
             read_original(args)
         except (ValueError, OSError, sqlite3.Error) as exc:
             parser.exit(1, f"{exc}\n")
-    elif args.cmd in ("supplement", "status"):
+    elif args.cmd in ("supplement", "retry-supplement", "status"):
         try:
             if args.cmd == "supplement":
                 supplement(args.parent, args.message)
+            elif args.cmd == "retry-supplement":
+                retry_supplement(args.child)
             else:
                 request_status(args.root)
         except (ValueError, OSError, sqlite3.Error, subprocess.SubprocessError) as exc:
