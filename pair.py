@@ -28,6 +28,13 @@ def database():
     ROOT.mkdir(parents=True, exist_ok=True, mode=0o700)
     con = sqlite3.connect(DB, timeout=5)
     con.row_factory = sqlite3.Row
+    version = con.execute("PRAGMA user_version").fetchone()[0]
+    if version == 4:
+        con.execute("""CREATE TEMP VIEW codex_pairs AS SELECT host AS codex,claude,cwd
+                       FROM main.pairs WHERE host_kind='codex'""")
+        return con
+    if version > 4:
+        raise ValueError(f"不支持此配对数据库版本：{version}")
     con.executescript("""
         CREATE TABLE IF NOT EXISTS pairs (
             codex TEXT PRIMARY KEY, claude TEXT UNIQUE NOT NULL, cwd TEXT NOT NULL
@@ -94,7 +101,31 @@ def database():
                 if "unsent_reason" not in {r["name"] for r in con.execute("PRAGMA table_info(requests)")}:
                     con.execute("ALTER TABLE requests ADD COLUMN unsent_reason TEXT")
                 con.execute("PRAGMA user_version=3")
+    con.execute("CREATE TEMP VIEW codex_pairs AS SELECT codex,claude,cwd FROM main.pairs")
     return con
+
+
+def host_column(con):
+    return "host" if con.execute("PRAGMA user_version").fetchone()[0] == 4 else "codex"
+
+
+def in_paired_workspace(pair, cwd=None):
+    """A bound session can run commands in another worktree of its own repository."""
+    if not pair:
+        return False
+    cwd = Path(cwd or Path.cwd()).resolve()
+    bound = Path(pair["cwd"]).resolve()
+    if cwd == bound:
+        return True
+
+    def common_dir(path):
+        found = subprocess.run(["git", "-C", str(path), "rev-parse", "--git-common-dir"],
+                               capture_output=True, text=True,
+                               env={k: v for k, v in os.environ.items() if not k.startswith("GIT_")})
+        return (path / found.stdout.strip()).resolve() if found.returncode == 0 else None
+
+    common = common_dir(bound)
+    return common is not None and common_dir(cwd) == common
 
 
 def content(blocks):
@@ -201,8 +232,8 @@ def hook(side):
     peer = "claude" if side == "codex" else "codex"
     with con:
         con.execute("BEGIN IMMEDIATE")
-        pair = con.execute(f"SELECT * FROM pairs WHERE {side}=?", (sid,)).fetchone()
-        if not pair or Path(event["cwd"]).resolve() != Path(pair["cwd"]):
+        pair = con.execute(f"SELECT * FROM codex_pairs WHERE {side}=?", (sid,)).fetchone()
+        if not in_paired_workspace(pair, event["cwd"]):
             return
         path = event.get("transcript_path")
         if path:
@@ -333,14 +364,15 @@ def claude_transcript(sid, cwd):
 
 
 def remove_pair(con, row):
-    con.execute("DELETE FROM request_replies WHERE request IN (SELECT id FROM requests WHERE codex=?)", (row["codex"],))
-    con.execute("DELETE FROM requests WHERE codex=?", (row["codex"],))
-    con.execute("DELETE FROM questions WHERE codex=? AND claude=?", (row["codex"], row["claude"]))
-    con.execute("DELETE FROM handoffs WHERE codex=? AND claude=?", (row["codex"], row["claude"]))
+    key = host_column(con)
+    con.execute(f"DELETE FROM request_replies WHERE request IN (SELECT id FROM requests WHERE {key}=?)", (row["codex"],))
+    con.execute(f"DELETE FROM requests WHERE {key}=?", (row["codex"],))
+    con.execute(f"DELETE FROM questions WHERE {key}=? AND claude=?", (row["codex"], row["claude"]))
+    con.execute(f"DELETE FROM handoffs WHERE {key}=? AND claude=?", (row["codex"], row["claude"]))
     con.execute("DELETE FROM sync_cursor WHERE recipient IN (?,?)", (row["codex"], row["claude"]))
     for table in ("streams", "messages", "compactions", "heartbeat_turns"):
         con.execute(f"DELETE FROM {table} WHERE sid IN (?,?)", (row["codex"], row["claude"]))
-    con.execute("DELETE FROM pairs WHERE codex=?", (row["codex"],))
+    con.execute(f"DELETE FROM pairs WHERE {key}=?", (row["codex"],))
 
 
 def bind(side, other, cwd, replace_peer_of=None):
@@ -358,17 +390,25 @@ def bind(side, other, cwd, replace_peer_of=None):
     peer = "claude" if side == "codex" else "codex"
     with database() as con:
         con.execute("BEGIN IMMEDIATE")
-        if con.execute("SELECT 1 FROM pairs WHERE codex=? OR claude=?", (aid, cid)).fetchone():
+        key = host_column(con)
+        if key == "host" and con.execute("""SELECT 1 FROM pairs WHERE host_kind!='codex'
+                AND (host IN (?,?) OR claude IN (?,?))""", (cid, aid, cid, aid)).fetchone():
+            raise ValueError("该会话已有其他类型的宿主配对。")
+        if con.execute("SELECT 1 FROM codex_pairs WHERE codex=? OR claude=?", (aid, cid)).fetchone():
             raise ValueError("该 ID 还被另一种客户端使用，无法唯一识别。")
-        target = con.execute(f"SELECT * FROM pairs WHERE {peer}=?", (other,)).fetchone()
+        target = con.execute(f"SELECT * FROM codex_pairs WHERE {peer}=?", (other,)).fetchone()
         if target and target[side] != current:
             if target[side] != replace_peer_of:
                 raise ValueError(f"对方已绑定另一个 {side} 会话 {target[side]}。更换前需确认解除这一对。")
             remove_pair(con, target)
-        own = con.execute(f"SELECT * FROM pairs WHERE {side}=?", (current,)).fetchone()
+        own = con.execute(f"SELECT * FROM codex_pairs WHERE {side}=?", (current,)).fetchone()
         if own and own[peer] != other:
             remove_pair(con, own)
-        con.execute("INSERT OR IGNORE INTO pairs VALUES (?,?,?)", (cid, aid, str(cwd)))
+        if key == "host":
+            con.execute("INSERT OR IGNORE INTO pairs(host,host_kind,claude,cwd) VALUES (?,'codex',?,?)",
+                        (cid, aid, str(cwd)))
+        else:
+            con.execute("INSERT OR IGNORE INTO pairs VALUES (?,?,?)", (cid, aid, str(cwd)))
         register_stream(con, cid, cpath)
         if apath:
             register_stream(con, aid, apath)
@@ -467,10 +507,11 @@ def handoff_excerpt(text, peer, digest):
 
 def read_original(args):
     variable = "CODEX_THREAD_ID" if args.side == "codex" else "CLAUDE_CODE_SESSION_ID"
-    row = database().execute(f"""SELECT h.body FROM handoffs h JOIN pairs p
-        ON p.codex=h.codex AND p.claude=h.claude WHERE p.{args.side}=? AND h.recipient=p.{args.side}
-        AND h.digest=? AND p.cwd=?""", (os.environ.get(variable), args.digest, str(Path.cwd().resolve()))).fetchone()
-    if not row:
+    con = database()
+    row = con.execute(f"""SELECT h.body,p.cwd FROM handoffs h JOIN codex_pairs p
+        ON p.codex=h.{host_column(con)} AND p.claude=h.claude WHERE p.{args.side}=? AND h.recipient=p.{args.side}
+        AND h.digest=?""", (os.environ.get(variable), args.digest)).fetchone()
+    if not in_paired_workspace(row):
         raise ValueError("当前配对会话没有这份交接原文。")
     if args.start is None and args.end is None:
         print(handoff_excerpt(row["body"], args.side, args.digest))
@@ -586,8 +627,9 @@ class ClaudeErrorTail:
 
 
 def check_request(con, request_id, pair):
-    row = con.execute("""SELECT r.unsent_reason FROM requests r JOIN pairs p USING(codex,claude)
-                         WHERE r.id=? AND r.codex=? AND r.claude=?""",
+    row = con.execute(f"""SELECT r.unsent_reason FROM requests r JOIN codex_pairs p
+                         ON r.{host_column(con)}=p.codex AND r.claude=p.claude
+                         WHERE r.id=? AND p.codex=? AND r.claude=?""",
                       (request_id, pair["codex"], pair["claude"])).fetchone()
     if not row:
         raise ValueError("请求已失效或不属于当前配对，请核对是否已解绑或换绑。")
@@ -598,10 +640,10 @@ def check_request(con, request_id, pair):
 def listen(request, timeout, resume=None):
     cid = os.environ.get("CODEX_THREAD_ID")
     with database() as con:
-        pair = con.execute("""SELECT p.*,s.path,c.path AS claude_path FROM pairs p JOIN streams s ON s.sid=p.codex
+        pair = con.execute("""SELECT p.*,s.path,c.path AS claude_path FROM codex_pairs p JOIN streams s ON s.sid=p.codex
             LEFT JOIN streams c ON c.sid=p.claude WHERE p.codex=?""",
                            (cid,)).fetchone()
-    if not pair or Path(pair["cwd"]).resolve() != Path.cwd().resolve():
+    if not in_paired_workspace(pair):
         raise ValueError("请从已配对的 Codex 会话和工作区开始监听。")
     if timeout < 1:
         raise ValueError("监听时长必须为正数。")
@@ -625,8 +667,8 @@ def listen(request, timeout, resume=None):
                     raise ValueError("请求不能为空。")
                 request_id = uuid.uuid4().hex
                 with con:
-                    inserted = con.execute("""INSERT INTO requests(id,codex,claude,unsent_reason)
-                        SELECT ?,codex,claude,? FROM pairs WHERE codex=? AND claude=?""",
+                    inserted = con.execute(f"""INSERT INTO requests(id,{host_column(con)},claude,unsent_reason)
+                        SELECT ?,codex,claude,? FROM codex_pairs WHERE codex=? AND claude=?""",
                                            (request_id, "中继尚未启动。", cid, pair["claude"])).rowcount
                     if not inserted:
                         raise ValueError("配对已更换，请核对后再派工。")
@@ -697,16 +739,16 @@ def send(side, text, *, result_for=None, progress_for=None, dispatch_id=None):
         raise ValueError("消息不能为空。")
     with database() as con:
         con.execute("BEGIN IMMEDIATE")
-        pair = con.execute(f"SELECT * FROM pairs WHERE {side}=?", (session_id(current),)).fetchone()
+        pair = con.execute(f"SELECT * FROM codex_pairs WHERE {side}=?", (session_id(current),)).fetchone()
         if not pair:
             raise ValueError("当前会话没有配对，请先用 ccxp 绑定。")
-        if dispatch_id and not con.execute("SELECT 1 FROM requests WHERE id=? AND codex=? AND claude=?",
+        if dispatch_id and not con.execute(f"SELECT 1 FROM requests WHERE id=? AND {host_column(con)}=? AND claude=?",
                                            (dispatch_id, pair["codex"], pair["claude"])).fetchone():
             raise ValueError("请求失效或配对已更换，请核对后再派工。")
         text = compact_handoff(con, pair, side, text)
         if result_for is not None or progress_for is not None:
             request_id = result_for if result_for is not None else progress_for
-            if side != "claude" or not con.execute("SELECT 1 FROM requests WHERE id=? AND codex=? AND claude=? AND unsent_reason IS NULL",
+            if side != "claude" or not con.execute(f"SELECT 1 FROM requests WHERE id=? AND {host_column(con)}=? AND claude=? AND unsent_reason IS NULL",
                     (request_id, pair["codex"], pair["claude"])).fetchone():
                 raise ValueError("当前 Claude 配对没有此请求。")
             if con.execute("SELECT 1 FROM request_replies WHERE request=? AND final=1", (request_id,)).fetchone():
@@ -740,8 +782,8 @@ def send(side, text, *, result_for=None, progress_for=None, dispatch_id=None):
     # stream-json exposes the SendMessage tool result itself; the relay's closing prose is not a reliable signal.
     if dispatch_id:
         with con:
-            changed = con.execute("""UPDATE requests SET unsent_reason=NULL
-                WHERE id=? AND codex=? AND claude=? AND unsent_reason IS NOT NULL""",
+            changed = con.execute(f"""UPDATE requests SET unsent_reason=NULL
+                WHERE id=? AND {host_column(con)}=? AND claude=? AND unsent_reason IS NOT NULL""",
                                   (dispatch_id, pair["codex"], pair["claude"])).rowcount
             if not changed:
                 raise ValueError("请求失效或配对已更换，请核对后再派工。")
@@ -797,6 +839,8 @@ def question_hook(event):
             return
         result = event.get("tool_response", {})
         with con:
+            if not con.execute("SELECT 1 FROM codex_pairs WHERE claude=?", (sid,)).fetchone():
+                return
             row = con.execute("SELECT form,answers FROM questions WHERE id=? AND claude=?", (token[5:], sid)).fetchone()
             if (row and row["answers"] and result.get("questions") == json.loads(row["form"])
                     and result.get("answers") == json.loads(row["answers"])):
@@ -807,12 +851,12 @@ def question_hook(event):
     token = uuid.uuid4().hex
     with con:
         con.execute("BEGIN IMMEDIATE")
-        pair = con.execute("SELECT * FROM pairs WHERE claude=? AND cwd=?",
+        pair = con.execute("SELECT * FROM codex_pairs WHERE claude=? AND cwd=?",
                            (sid, str(Path(event["cwd"]).resolve()))).fetchone()
         if not pair:
             return
-        con.execute("DELETE FROM questions WHERE seen < ?", (time.time() - 3600,))
-        con.execute("INSERT INTO questions(id,codex,claude,form,seen) VALUES(?,?,?,?,?)",
+        con.execute("DELETE FROM questions WHERE claude=? AND seen < ?", (sid, time.time() - 3600))
+        con.execute(f"INSERT INTO questions(id,{host_column(con)},claude,form,seen) VALUES(?,?,?,?,?)",
                     (token, pair["codex"], sid, json.dumps(form), time.time()))
     # Claude keeps its native dialog open and cancels this hook if the user answers locally.
     deadline = time.monotonic() + 3500
@@ -834,7 +878,7 @@ def question_hook(event):
 
 
 def pending_questions(con, pair):
-    rows = con.execute("""SELECT id,form FROM questions WHERE codex=? AND claude=?
+    rows = con.execute(f"""SELECT id,form FROM questions WHERE {host_column(con)}=? AND claude=?
                           AND answers IS NULL AND seen>? ORDER BY rowid""",
                        (pair["codex"], pair["claude"], time.time() - 3))
     return [{"id": r["id"], "questions": json.loads(r["form"])} for r in rows]
@@ -844,9 +888,9 @@ def question_command(token=None, choices=None):
     con = database()
     with con:
         con.execute("BEGIN IMMEDIATE")
-        pair = con.execute("SELECT * FROM pairs WHERE codex=? AND cwd=?",
-                           (os.environ.get("CODEX_THREAD_ID"), str(Path.cwd().resolve()))).fetchone()
-        if not pair:
+        pair = con.execute("SELECT * FROM codex_pairs WHERE codex=?",
+                           (os.environ.get("CODEX_THREAD_ID"),)).fetchone()
+        if not in_paired_workspace(pair):
             raise ValueError("当前 Codex 会话在此工作区没有配对。")
         forms = pending_questions(con, pair)
         if token is None:
@@ -1026,11 +1070,11 @@ def main():
             if args.peer_of:
                 side = args.peer_of
                 variable = "CODEX_THREAD_ID" if side == "codex" else "CLAUDE_CODE_SESSION_ID"
-                pair = con.execute(f"SELECT * FROM pairs WHERE {side}=?", (os.environ.get(variable),)).fetchone()
-                if not pair or Path(pair["cwd"]).resolve() != Path.cwd().resolve():
+                pair = con.execute(f"SELECT * FROM codex_pairs WHERE {side}=?", (os.environ.get(variable),)).fetchone()
+                if not in_paired_workspace(pair):
                     parser.error("No paired session in this workspace")
                 args.sid = pair["claude" if side == "codex" else "codex"]
-            r = con.execute("SELECT * FROM pairs WHERE codex=? OR claude=?", (args.sid, args.sid)).fetchone()
+            r = con.execute("SELECT * FROM codex_pairs WHERE codex=? OR claude=?", (args.sid, args.sid)).fetchone()
             if not r:
                 parser.error("No such paired session")
             with con:
@@ -1048,7 +1092,7 @@ def main():
             for row in rows:
                 print(json.dumps(dict(row), ensure_ascii=False))
             return
-        row = con.execute("SELECT * FROM pairs WHERE codex=?", (args.codex_id,)).fetchone()
+        row = con.execute("SELECT * FROM codex_pairs WHERE codex=?", (args.codex_id,)).fetchone()
         if not row:
             parser.error("No such paired thread")
         if args.cmd == "unlink":
