@@ -76,6 +76,9 @@ Run these from the bound workspace using the path to your installed `pair.py`.
 | Task | Command |
 | --- | --- |
 | Ask Claude and receive replies in this host turn | `pair.py listen --request "Review the current diff"` |
+| Add evidence that needs another judgment | `pair.py supplement MAIN_ID --message "Two entries were duplicates; reassess the threshold."` |
+| Inspect missing results and the peer’s live state | `pair.py status MAIN_ID` |
+| Send an informational notice during an audit | `pair.py send --from codex --notify --message "FYI only"` |
 | List pending Claude choices from the host (also shown by `listen`) | `pair.py questions` |
 | Submit the second option and wait for Claude’s tool receipt | `pair.py answer <form-id> --choice 2` |
 | Return the requested result from Claude | `pair.py send --from claude --result-for ID --message "Checks passed: …"` |

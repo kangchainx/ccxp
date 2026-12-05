@@ -39,6 +39,10 @@ def database():
         CREATE TABLE IF NOT EXISTS requests (
             id TEXT PRIMARY KEY, host TEXT NOT NULL, claude TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS supplements (
+            child TEXT PRIMARY KEY, parent TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS supplements_by_parent ON supplements(parent);
         CREATE TABLE IF NOT EXISTS request_replies (
             seq INTEGER PRIMARY KEY, request TEXT NOT NULL, final INTEGER NOT NULL, body TEXT NOT NULL
         );
@@ -362,10 +366,14 @@ def sync_header(con, pair, side, sid, peer, peer_id, force=False):
         turn = "Codex turn" if side == "codex" else "turn"
         header = (f"Paired Claude Code. If your conclusion depends on Claude's work, run {command} "
                   f"listen --request '<task and required evidence>' and keep this {turn} open. "
+                  "For new evidence needing Claude judgment use supplement MAIN_ID --message evidence. "
+                  "Register it before finalizing, even if the main answer just arrived. After submitting, keep reading "
+                  "the main listener or resume MAIN_ID to consume every required result. Check coverage and retest. "
+                  "After timeout use status MAIN_ID; if offline or stalled report the specific blocker. "
                   "Poll the running process through progress and unrelated replies. On timeout or interruption "
                   "use listen --resume ID without resending. Consume the matching final result, verify its "
                   "substance and retest as needed before giving the user one integrated final answer. "
-                  f"Use {command} send --from {side} --message '<text>' only for notices needing no reply. "
+                  f"Use {command} send --from {side} --notify --message '<text>' only for notices needing no reply. "
                   + ("" if side == "codex" else f"Host is {host_name}. "))
     else:
         host_name = side_label(host_kind)
@@ -648,6 +656,7 @@ def in_paired_workspace(pair, cwd=None):
 
 def remove_pair(con, row):
     host = row["host"]
+    con.execute("DELETE FROM supplements WHERE parent IN (SELECT id FROM requests WHERE host=?)", (host,))
     con.execute("DELETE FROM request_replies WHERE request IN (SELECT id FROM requests WHERE host=?)", (host,))
     con.execute("DELETE FROM requests WHERE host=?", (host,))
     con.execute("DELETE FROM questions WHERE host=? AND claude=?", (host, row["claude"]))
@@ -806,9 +815,9 @@ def original_command(side, digest, *interval):
     return shlex.join(command)
 
 
-def compact_handoff(con, pair, side, text):
+def compact_handoff(con, pair, side, text, *, reference=False):
     raw = text.encode()
-    if len(raw) <= HISTORY_BYTES:
+    if len(raw) <= HISTORY_BYTES and not reference:
         return text
     peer = "claude" if side in HOST_KINDS else pair["host_kind"]
     digest = hashlib.sha256(raw).hexdigest()
@@ -816,7 +825,8 @@ def compact_handoff(con, pair, side, text):
     con.execute("INSERT OR IGNORE INTO handoffs VALUES (?,?,?,?,?)",
                 (pair["host"], pair["claude"], recipient, digest, text))
     if peer == "claude":
-        return f"Read the paired handoff excerpt now and act on it: {original_command(peer, digest)}"
+        return (f"Read the paired handoff and act on it. Run this command from the paired workspace: "
+                f"cd {shlex.quote(pair['cwd'])} && {original_command(peer, digest)}")
     return handoff_excerpt(text, peer, digest)
 
 
@@ -843,7 +853,8 @@ def read_original(args):
     if not in_paired_workspace(row):
         raise ValueError("当前配对会话没有这份交接原文。")
     if args.start is None and args.end is None:
-        print(handoff_excerpt(row["body"], args.side, args.digest))
+        body = row["body"]
+        print(body if len(body.encode()) <= HISTORY_BYTES else handoff_excerpt(body, args.side, args.digest))
         return
     if args.start is None or args.end is None or not 0 <= args.start < args.end <= len(row["body"]):
         raise ValueError("原文区间无效。")
@@ -988,6 +999,89 @@ def resolve_host_pair(con, require_stream=False):
     return kind, hid, pair
 
 
+def dispatch_request(con, pair, request, parent=None):
+    if not request.strip():
+        raise ValueError("请求不能为空。")
+    request_id = uuid.uuid4().hex
+    with con:
+        con.execute("BEGIN IMMEDIATE")
+        if parent is not None:
+            main = con.execute("""SELECT unsent_reason FROM requests WHERE id=? AND host=? AND claude=?
+                    AND id NOT IN (SELECT child FROM supplements)""", (parent, pair["host"], pair["claude"])).fetchone()
+            if not main:
+                raise ValueError("请使用当前配对的主请求 ID 添加补充。")
+            if main["unsent_reason"] and main["unsent_reason"] != "中继尚未启动。":
+                raise ValueError(f"主请求未发送：{main['unsent_reason']}")
+        inserted = con.execute("""INSERT INTO requests(id,host,claude,unsent_reason)
+            SELECT ?,host,claude,? FROM pairs WHERE host=? AND claude=?""",
+                               (request_id, "中继尚未启动。", pair["host"], pair["claude"])).rowcount
+        if not inserted:
+            raise ValueError("配对已更换，请核对后再派工。")
+        if parent is not None:
+            con.execute("INSERT INTO supplements(child,parent) VALUES(?,?)", (request_id, parent))
+    print(f"[ccxp 请求 {request_id}] 请保留此 ID，以便核对投递状态和回信。", flush=True)
+    args = [sys.executable, str(SCRIPT), "send", "--from", "claude"]
+    if "SESSION_PAIR_DIR" in os.environ:
+        args = ["env", "SESSION_PAIR_DIR=" + str(ROOT.resolve()), *args]
+    cli = shlex.join(args)
+    instruction = (f"CCXP request {request_id}. Report progress using {cli} --progress-for {request_id} "
+                   f"--message '<update>'. When the requested work is finished, return the actual result "
+                   f"and evidence using {cli} --result-for {request_id} --message '<result>'.")
+    if parent:
+        instruction += (f" This supplements main request {parent}. Judge the new evidence explicitly, "
+                        "state whether the conclusion changes, and return the reasoning under the supplement ID.")
+    try:
+        receipt = send(pair["host_kind"], instruction + "\n\n" + request, dispatch_id=request_id)
+    except (ValueError, OSError, sqlite3.Error, subprocess.SubprocessError) as exc:
+        with con:
+            con.execute("UPDATE requests SET unsent_reason=? WHERE id=? AND unsent_reason IS NOT NULL",
+                        (str(exc), request_id))
+        check_request(con, request_id, pair)
+        raise ValueError(f"{exc} 请核对对端收件内容和请求 ID，确认后用 listen --resume {parent or request_id} 读取回信。") from exc
+    print(receipt, flush=True)
+    return request_id
+
+
+def main_request_id(con, request_id):
+    row = con.execute("SELECT parent FROM supplements WHERE child=?", (request_id,)).fetchone()
+    return row["parent"] if row else request_id
+
+
+def request_group(con, pair, root):
+    return con.execute("""SELECT r.id,r.unsent_reason FROM requests r
+        WHERE r.host=? AND r.claude=? AND (r.id=? OR r.id IN
+        (SELECT child FROM supplements WHERE parent=?)) ORDER BY r.rowid""",
+        (pair["host"], pair["claude"], root, root)).fetchall()
+
+
+def supplement(parent, message):
+    with database() as con:
+        _, _, pair = resolve_host_pair(con)
+        if not in_paired_workspace(pair):
+            raise ValueError("请从已配对宿主的工作区添加补充。")
+        child = dispatch_request(con, pair, message, parent)
+    print(f"收尾前核对结果中包含补充 {child} 的实质判断。若缺少，运行 listen --resume {parent}。")
+
+
+def request_status(root):
+    with database() as con:
+        _, _, pair = resolve_host_pair(con)
+        if not in_paired_workspace(pair):
+            raise ValueError("请从配对工作区检查状态。")
+        root = main_request_id(con, root)
+        check_request(con, root, pair)
+        for row in request_group(con, pair, root):
+            reply = con.execute("SELECT final,body FROM request_replies WHERE request=? ORDER BY seq DESC LIMIT 1",
+                                (row["id"],)).fetchone()
+            state = row["unsent_reason"] or ("等待首份回信" if not reply else
+                                              ("已有结果" if reply["final"] else "进度：" + reply["body"][:240]))
+            print(row["id"], state, flush=True)
+    listing = subprocess.run(["claude", "agents", "--json"], cwd=pair["cwd"], capture_output=True,
+                             text=True, check=True, timeout=15)
+    matches = [a for a in json.loads(listing.stdout) if a.get("sessionId") == pair["claude"]]
+    print("Claude:", [(a.get("status"), a.get("waitingFor")) for a in matches] if matches else "离线")
+
+
 def listen(request, timeout, resume=None):
     with database() as con:
         host_kind, hid, pair = resolve_host_pair(con, require_stream=True)
@@ -1012,44 +1106,34 @@ def listen(request, timeout, resume=None):
             server.listen()
             request_id = resume
             if request is not None:
-                if not request.strip():
-                    raise ValueError("请求不能为空。")
-                request_id = uuid.uuid4().hex
-                with con:
-                    inserted = con.execute("""INSERT INTO requests(id,host,claude,unsent_reason)
-                        SELECT ?,host,claude,? FROM pairs WHERE host=? AND claude=?""",
-                                           (request_id, "中继尚未启动。", hid, pair["claude"])).rowcount
-                    if not inserted:
-                        raise ValueError("配对已更换，请核对后再派工。")
-                print(f"[ccxp 请求 {request_id}] 请保留此 ID，以便核对投递状态和回信。", flush=True)
-                cli = shlex.join([sys.executable, str(SCRIPT), "send", "--from", "claude"])
-                instruction = (f"CCXP request {request_id}. Report progress using {cli} --progress-for {request_id} "
-                               f"--message '<update>'. When the requested work is finished, return the actual result "
-                               f"and evidence using {cli} --result-for {request_id} --message '<result>'.")
-                try:
-                    receipt = send(host_kind, instruction + "\n\n" + request, dispatch_id=request_id)
-                except (ValueError, OSError, sqlite3.Error, subprocess.SubprocessError) as exc:
-                    with con:
-                        con.execute("UPDATE requests SET unsent_reason=? WHERE id=? AND unsent_reason IS NOT NULL",
-                                    (str(exc), request_id))
-                    check_request(con, request_id, pair)
-                    raise ValueError(f"{exc} 请核对对端收件内容和请求 ID，确认后用 listen --resume {request_id} 读取回信。") from exc
-                print(receipt, flush=True)
+                request_id = dispatch_request(con, pair, request)
             elif resume is not None:
-                check_request(con, resume, pair)
+                request_id = main_request_id(con, resume)
+                check_request(con, request_id, pair)
             print("本轮正在接收 Claude Code 回信。", flush=True)
             until = time.monotonic() + timeout
             last_seq = 0
+            finished = set()
             while time.monotonic() < until and not turn_ended(transcript, host_kind):
                 if request_id:
-                    check_request(con, request_id, pair)
-                    for reply in con.execute("SELECT * FROM request_replies WHERE request=? AND seq>? ORDER BY seq",
-                                             (request_id, last_seq)):
+                    with con:
+                        con.execute("BEGIN")
+                        check_request(con, request_id, pair)
+                        group = request_group(con, pair, request_id)
+                        replies = con.execute("""SELECT * FROM request_replies WHERE seq>? AND
+                            (request=? OR request IN (SELECT child FROM supplements WHERE parent=?))
+                            ORDER BY seq""", (last_seq, request_id, request_id)).fetchall()
+                    for reply in replies:
                         label = "结果" if reply["final"] else "进度"
-                        print(f"[ccxp {label} {request_id}] {reply['body']}", flush=True)
+                        print(f"[ccxp {label} {reply['request']}] {reply['body']}", flush=True)
                         last_seq = reply["seq"]
                         if reply["final"]:
-                            return
+                            finished.add(reply["request"])
+                    if all(r["id"] in finished for r in group):
+                        return
+                    for row in group:
+                        if row["unsent_reason"] and row["unsent_reason"] != "中继尚未启动。":
+                            raise ValueError(f"请求 {row['id']} 未发送：{row['unsent_reason']}。本次结论仍受阻。")
                 errors.poll()
                 for form in pending_questions(con, pair):
                     if form["id"] not in announced_questions:
@@ -1071,7 +1155,7 @@ def listen(request, timeout, resume=None):
                     conn.sendall(b"1")
             if request_id:
                 check_request(con, request_id, pair)
-                raise ValueError(f"尚未消费本请求的最终结果。请用 listen --resume {request_id} 继续等待。")
+                raise ValueError(f"尚未消费本请求的最终结果。先运行 status {request_id} 核对未完成项及对端状态。有进展可用 listen --resume {request_id} 继续等待；离线或持续无进展时报告阻塞。")
             if time.monotonic() >= until:
                 raise ValueError("本次监听超时。如仍依赖对端工作，请检查 history 并继续 listen。")
         finally:
@@ -1082,7 +1166,7 @@ def enqueue_inbox(con, host_id, body):
     con.execute("INSERT INTO inbox(host,body,created) VALUES (?,?,?)", (host_id, body, time.time()))
 
 
-def send(side, text, *, result_for=None, progress_for=None, dispatch_id=None):
+def send(side, text, *, result_for=None, progress_for=None, dispatch_id=None, notify=False):
     """Deliver text into the paired session as a new turn."""
     current = current_side_id(side)
     if not current:
@@ -1101,7 +1185,19 @@ def send(side, text, *, result_for=None, progress_for=None, dispatch_id=None):
         if dispatch_id and not con.execute("SELECT 1 FROM requests WHERE id=? AND host=? AND claude=?",
                                            (dispatch_id, pair["host"], pair["claude"])).fetchone():
             raise ValueError("请求失效或配对已更换，请核对后再派工。")
-        text = compact_handoff(con, pair, side, text)
+        if side in HOST_KINDS and not dispatch_id and not notify:
+            active = con.execute("""SELECT COALESCE(s.parent,r.id) AS root FROM requests r
+                LEFT JOIN supplements s ON s.child=r.id WHERE r.host=? AND r.claude=? AND
+                (r.unsent_reason IS NULL OR r.unsent_reason='中继尚未启动。') AND NOT EXISTS
+                (SELECT 1 FROM request_replies WHERE request=r.id AND final=1)
+                ORDER BY r.rowid DESC LIMIT 1""", (pair["host"], pair["claude"])).fetchone()
+            if active:
+                raise ValueError(f"有待答请求。影响结论的证据请用 supplement {active['root']} --message 内容；"
+                                 "单纯告知请用 send --notify。此消息尚未发送。")
+        # Keep evidence and reply IDs verbatim across the model-based relay.
+        is_supplement = dispatch_id and con.execute("SELECT 1 FROM supplements WHERE child=?",
+                                                     (dispatch_id,)).fetchone()
+        text = compact_handoff(con, pair, side, text, reference=bool(is_supplement))
         if result_for is not None or progress_for is not None:
             request_id = result_for if result_for is not None else progress_for
             if side != "claude" or not con.execute(
@@ -1135,7 +1231,7 @@ def send(side, text, *, result_for=None, progress_for=None, dispatch_id=None):
     name = matches[0].get("name")
     if not name or sum(s.get("name") == name for s in sessions) != 1:
         raise ValueError(f"Claude Code 当前没有为会话 {pair['claude']} 提供可唯一定位的消息名称。")
-    body = echo_tag(side, "claude") + " " + text
+    body = echo_tag(side, "claude") + (" [FYI only; no reply requested] " if notify else " ") + text
     prompt = ("Relay this JSON object with a single SendMessage call. Copy the to and message values "
               "verbatim, without JSON quoting. Do not choose another recipient, retry, or execute the task.\n"
               + json.dumps({"to": name, "message": body}, ensure_ascii=False))
@@ -1420,8 +1516,13 @@ def main():
     p.add_argument("--from", dest="side", choices=list(SIDES), required=True)
     p.add_argument("--message", required=True)
     reply = p.add_mutually_exclusive_group()
+    reply.add_argument("--notify", action="store_true", help="One-way notice; no judgment or reply required")
     reply.add_argument("--result-for", metavar="ID", help="Return the final result for this request")
     reply.add_argument("--progress-for", metavar="ID", help="Report progress on this request")
+    p = cmds.add_parser("supplement", help="Attach evidence requiring a separate judgment to a main request")
+    p.add_argument("parent")
+    p.add_argument("--message", required=True)
+    cmds.add_parser("status", help="Inspect required replies and live peer status").add_argument("root")
     p = cmds.add_parser("listen", help="Receive paired replies in this host turn until timeout or interruption")
     target = p.add_mutually_exclusive_group()
     target.add_argument("--resume", metavar="ID", help="Read saved replies and continue waiting without resending")
@@ -1463,6 +1564,14 @@ def main():
             read_original(args)
         except (ValueError, OSError, sqlite3.Error) as exc:
             parser.exit(1, f"{exc}\n")
+    elif args.cmd in ("supplement", "status"):
+        try:
+            if args.cmd == "supplement":
+                supplement(args.parent, args.message)
+            else:
+                request_status(args.root)
+        except (ValueError, OSError, sqlite3.Error, subprocess.SubprocessError) as exc:
+            parser.exit(1, f"{exc}\n")
     elif args.cmd == "listen":
         try:
             listen(args.request, args.timeout, args.resume)
@@ -1472,7 +1581,7 @@ def main():
             parser.exit(1, f"{exc}\n")
     elif args.cmd == "send":
         try:
-            print(send(args.side, args.message, result_for=args.result_for, progress_for=args.progress_for))
+            print(send(args.side, args.message, result_for=args.result_for, progress_for=args.progress_for, notify=args.notify))
         except (ValueError, OSError, sqlite3.Error, subprocess.SubprocessError) as exc:
             parser.exit(1, f"{exc}\n")
     elif args.cmd == "create":

@@ -69,10 +69,10 @@ Skill 会先识别当前是 Codex、Grok Build 还是 Claude Code。在 Codex / 
 
 ## 让两边直接对话
 
-绑定后，需要 Claude 的工作结果时使用带请求 ID 的监听。单纯告知时可用 `pair.py send --from 本端 --message 内容`。
+绑定后，需要 Claude 的工作结果时使用带请求 ID 的监听。单纯告知时可用 `pair.py send --from 本端 --notify --message 内容`。
 
 - Claude 提问时，`pair.py listen` 会列出待答题目，也可用 `pair.py questions` 查询。用 `pair.py answer 表单ID --choice 2` 选择第二项并等待 Claude 的工具回执。升级后从安装目录再运行一次 `python3 pair.py install`，让新发起的题目进入答题通道。远程答题时限为 58 分 20 秒；超时后可在 Claude Code 终端回答仍在等待的题目。
-- 宿主用 `pair.py listen --request "请评审……"` 派工并在本轮持续读取输出。Claude 用 `send --from claude --progress-for ID` 回报进度，完成后用 `--result-for ID` 回传结果，两者都用 `--message` 提供正文。监听超时或中断后用 `listen --resume ID` 读取已保存的回信。宿主核对结果、完成必要复测，再给用户一次结论。
+- 宿主用 `pair.py listen --request "请评审……"` 派工并在本轮持续读取输出。Claude 用 `send --from claude --progress-for ID` 回报进度，完成后用 `--result-for ID` 回传结果，两者都用 `--message` 提供正文。监听超时或中断后用 `listen --resume ID` 读取已保存的回信。新增证据需要 Claude 判断时，用 `supplement 主请求ID --message 内容` 登记必答补充。用 `status 主请求ID` 核对未决项及对端状态。宿主读到主问题和每份补充的实质结果、完成必要复测后，再给用户一次结论。
 - 发往 Claude Code 由一个临时的无界面 Claude 会话转交（Claude Code 只接收来自 Claude 会话的消息）。脚本用配对 UUID 在 `claude agents --json` 中查出目标的当前名称，自动名称同样可用。目标会话需要正在运行，每次转交消耗少量额度。
 - 发往 Codex 走 `codex queue`；发往 Grok Build 写入本地 inbox，由 `stop` / hook 以 followup 或 additional_context 投递。
 - 投递的消息以 `[Claude Code → Codex]`、`[Codex → Claude Code]`、`[Claude Code → Grok Build]` 或 `[Grok Build → Claude Code]` 开头。

@@ -205,6 +205,52 @@ class SyncStatusTests(unittest.TestCase):
             finally:
                 listener.kill()
 
+    def test_main_and_all_supplements_gate_resume(self):
+        root, child, sibling = (uuid.uuid4().hex for _ in range(3))
+        with sqlite3.connect(self.root / "pairs.sqlite3") as con:
+            con.executemany("INSERT INTO requests(id,host,claude) VALUES (?,?,?)",
+                            [(r, self.codex, self.claude) for r in (root, child, sibling)])
+            con.executemany("INSERT INTO supplements(child,parent) VALUES (?,?)",
+                            [(child, root), (sibling, root)])
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.cli("send", "--from", "codex", "--message", "please reassess")
+        self.cli("send", "--from", "claude", "--result-for", root, "--message", "baseline")
+        self.cli("send", "--from", "claude", "--result-for", child, "--message", "first correction")
+        self.cli("send", "--from", "claude", "--progress-for", sibling, "--message", "investigating")
+        self.stub_claude([])
+        status = self.cli("status", root)
+        self.assertIn("离线", status)
+        self.assertIn(sibling + " 进度：investigating", status)
+        with self.assertRaises(subprocess.CalledProcessError) as timed:
+            self.cli("listen", "--resume", child, "--timeout", "1")
+        self.assertIn("baseline", timed.exception.output)
+        self.cli("send", "--from", "claude", "--result-for", sibling, "--message", "second correction")
+        replay = self.cli("listen", "--resume", root, "--timeout", "1")
+        for text in ("baseline", "first correction", "second correction"):
+            self.assertIn(text, replay)
+
+    def test_late_supplement_reopens_completed_main_and_reports_offline(self):
+        root = uuid.uuid4().hex
+        with sqlite3.connect(self.root / "pairs.sqlite3") as con:
+            con.execute("INSERT INTO requests(id,host,claude) VALUES(?,?,?)", (root, self.codex, self.claude))
+        self.cli("send", "--from", "claude", "--result-for", root, "--message", "baseline")
+        self.assertIn("baseline", self.cli("listen", "--resume", root))
+        self.stub_claude([])
+        evidence = "D and E failed independently; reassess."
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.cli("supplement", root, "--message", evidence)
+        with sqlite3.connect(self.root / "pairs.sqlite3") as con:
+            child, = con.execute("SELECT child FROM supplements WHERE parent=?", (root,)).fetchone()
+            digest, = con.execute("SELECT digest FROM handoffs WHERE recipient=?", (self.claude,)).fetchone()
+        original = self.cli("original", "--for", "claude", digest)
+        self.assertIn(child, original)
+        self.assertIn(evidence, original)
+        self.assertNotIn("[ccxp excerpt", original)
+        blocked = self.failed_listen("--resume", root)
+        self.assertIn(child, blocked.stderr)
+        self.assertIn("受阻", blocked.stderr)
+        self.assertIn("离线", self.cli("status", root))
+
     def test_codex_receives_wait_instructions_without_new_peer_text(self):
         event = json.dumps(dict(hook_event_name="UserPromptSubmit", cwd=str(self.root),
                                 session_id=self.codex, transcript_path=str(self.cx)))

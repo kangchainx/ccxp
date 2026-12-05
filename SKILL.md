@@ -31,9 +31,11 @@ description: 在同一工作区把当前 Codex 或 Grok Build 宿主会话与 Cl
 
 只要本轮结论可能因 Claude 的实现、修复、复核或判断而改变，宿主就用本目录的 `pair.py listen --request '任务、约束、需要回传的结果与证据'` 派工。记住输出的请求 ID，在同一轮持续读取这个进程（如用 write_stdin 或轮询 Shell 输出）；等待期间可以做独立验证。投递回执、进度、API 状态和其他请求的消息都只作为中间信息。监听超时或进程中断时，用 `pair.py listen --resume 请求ID` 读取已保存回信并继续等待，不重复派工。若提示请求未发送，先处理离线或配置原因后再派工。若回执缺失或正文被改写，先核对 Claude 实际收到的正文和请求 ID，再决定是否续听。解绑或换绑后原请求失效。若此前已用普通 send 派工，开启不带参数的 listen，检查 history 中是否已有该任务的实质回信，核对任务与证据，超时则继续监听。
 
+等待期间新增证据或追问，只要需要 Claude 判断，就用本目录的 `pair.py supplement 主请求ID --message 内容`。它会登记独立的必答项；原监听仍在运行时继续读取，若刚刚退出则 `listen --resume 主请求ID` 重读完整结果。主问题和每份补充都收到实质结果，且已逐项核对、完成必要复测后，才给用户一次综合回复。单纯告知用 `send --from 本端 --notify --message 内容`，无需等回复。超时先用 `status 主请求ID` 检查每项进度、对端是否离线或等待输入。有进展则续听；持续无进展且无法恢复时，报告未决的补充与阻塞原因。
+
 Claude 收到带 ID 的请求，使用请求内给出的完整命令，阶段进展用 `send --from claude --progress-for 请求ID --message '进展'`，完成后用 `--result-for 请求ID --message '实际结果、验证证据和遗留问题'`。宿主收到对应结果后核对内容，需要复测就实际复测。若结果缺少决定结论的证据，继续追问并等待。直到这些依赖处理完毕才给用户一次综合结论。用户明确取消或确需用户操作才能继续时，如实说明状态。
 
-仅作告知、确实无需回信时，用 `pair.py send --from 本端 --message '内容'`。普通回信仍可由裸 listen 接收；无监听时，Codex 走 `codex queue`，Grok Build 进入本地 inbox，并在 `stop` / 后续 hook 中以 followup 或 additional_context 投递。
+仅作告知、确实无需回信时，用 `pair.py send --from 本端 --notify --message '内容'`。普通回信仍可由裸 listen 接收；无监听时，Codex 走 `codex queue`，Grok Build 进入本地 inbox，并在 `stop` / 后续 hook 中以 followup 或 additional_context 投递。
 
 绑定后的普通提交只自动补充对端新增的可见文字。Codex 定时巡检的回执从同步和 history 中排除。本端上下文压缩后会重新给一次投递和回查提示。有内容被截短、上下文压缩、提交中断，或用户想回看时，在绑定工作区运行本目录的 `pair.py history --peer-of <本端> --limit 5`（本端为 `codex`、`grok` 或 `claude`）。结果含序号，继续往前翻用 `--through 最小序号减一 --limit 5`。只把当下需要的原文带回对话。
 
