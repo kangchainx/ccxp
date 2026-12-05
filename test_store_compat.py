@@ -51,6 +51,28 @@ class StoreCompatTest(unittest.TestCase):
                     self.assertEqual(con.execute("SELECT id FROM requests").fetchone()[0], "other")
                     self.assertEqual(con.execute("PRAGMA user_version").fetchone()[0], 4)
 
+    def test_interrupted_migration_rolls_back_and_restarts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "pairs.sqlite3"
+            with sqlite3.connect(db) as con:
+                con.executescript(LEGACY_V3)
+                con.execute("INSERT INTO pairs VALUES('c','a',?)", (tmp,))
+            with patch.multiple(pair, DB=db, ROOT=Path(tmp)):
+                con.set_authorizer(lambda action, dbname, table, *_: sqlite3.SQLITE_DENY
+                                   if action == sqlite3.SQLITE_ALTER_TABLE and table == "questions"
+                                   else sqlite3.SQLITE_OK)
+                with patch.object(sqlite3, "connect", return_value=con), self.assertRaises(sqlite3.DatabaseError):
+                    pair.database()
+                con.close()
+                with sqlite3.connect(db) as reopened:
+                    self.assertEqual(reopened.execute("PRAGMA user_version").fetchone()[0], 3)
+                    for table in ("pairs", "requests", "questions", "handoffs"):
+                        self.assertIn("codex", [r[1] for r in reopened.execute(f"PRAGMA table_info({table})")])
+                    self.assertEqual(reopened.execute("SELECT codex FROM pairs").fetchone()[0], "c")
+                with pair.database() as upgraded:
+                    self.assertEqual(upgraded.execute("SELECT host FROM pairs").fetchone()[0], "c")
+                    self.assertEqual(upgraded.execute("PRAGMA user_version").fetchone()[0], 4)
+
     def test_fresh_store_is_v4(self):
         with tempfile.TemporaryDirectory() as tmp:
             db = Path(tmp) / "pairs.sqlite3"

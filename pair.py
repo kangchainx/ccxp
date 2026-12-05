@@ -123,48 +123,17 @@ def database():
                                         (row["sid"], row["identity"]))
                 if "unsent_reason" not in {r["name"] for r in con.execute("PRAGMA table_info(requests)")}:
                     con.execute("ALTER TABLE requests ADD COLUMN unsent_reason TEXT")
-                con.executescript("""
-                    CREATE TABLE pairs_v4 (
-                        host TEXT PRIMARY KEY, host_kind TEXT NOT NULL CHECK(host_kind IN ('codex','grok')),
-                        claude TEXT UNIQUE NOT NULL, cwd TEXT NOT NULL
-                    );
-                    INSERT INTO pairs_v4(host,host_kind,claude,cwd) SELECT codex,'codex',claude,cwd FROM pairs;
-                    DROP TABLE pairs;
-                    ALTER TABLE pairs_v4 RENAME TO pairs;
-                """)
-                req_cols = {r["name"] for r in con.execute("PRAGMA table_info(requests)")}
-                if "codex" in req_cols and "host" not in req_cols:
-                    con.executescript("""
-                        CREATE TABLE requests_v4 (
-                            id TEXT PRIMARY KEY, host TEXT NOT NULL, claude TEXT NOT NULL, unsent_reason TEXT
-                        );
-                        INSERT INTO requests_v4(id,host,claude,unsent_reason)
-                            SELECT id,codex,claude,unsent_reason FROM requests;
-                        DROP TABLE requests;
-                        ALTER TABLE requests_v4 RENAME TO requests;
-                    """)
-                q_cols = {r["name"] for r in con.execute("PRAGMA table_info(questions)")}
-                if "codex" in q_cols and "host" not in q_cols:
-                    con.executescript("""
-                        CREATE TABLE questions_v4 (
-                            id TEXT PRIMARY KEY, host TEXT NOT NULL, claude TEXT NOT NULL,
-                            form TEXT NOT NULL, answers TEXT, seen REAL NOT NULL, receipt TEXT
-                        );
-                        INSERT INTO questions_v4 SELECT id,codex,claude,form,answers,seen,receipt FROM questions;
-                        DROP TABLE questions;
-                        ALTER TABLE questions_v4 RENAME TO questions;
-                    """)
-                h_cols = {r["name"] for r in con.execute("PRAGMA table_info(handoffs)")}
-                if "codex" in h_cols and "host" not in h_cols:
-                    con.executescript("""
-                        CREATE TABLE handoffs_v4 (
-                            host TEXT NOT NULL, claude TEXT NOT NULL, recipient TEXT NOT NULL,
-                            digest TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(host,claude,recipient,digest)
-                        );
-                        INSERT INTO handoffs_v4 SELECT codex,claude,recipient,digest,body FROM handoffs;
-                        DROP TABLE handoffs;
-                        ALTER TABLE handoffs_v4 RENAME TO handoffs;
-                    """)
+                con.execute("""CREATE TABLE pairs_v4 (
+                    host TEXT PRIMARY KEY, host_kind TEXT NOT NULL CHECK(host_kind IN ('codex','grok')),
+                    claude TEXT UNIQUE NOT NULL, cwd TEXT NOT NULL)""")
+                con.execute("""INSERT INTO pairs_v4(host,host_kind,claude,cwd)
+                               SELECT codex,'codex',claude,cwd FROM pairs""")
+                con.execute("DROP TABLE pairs")
+                con.execute("ALTER TABLE pairs_v4 RENAME TO pairs")
+                for table in ("requests", "questions", "handoffs"):
+                    cols = {r["name"] for r in con.execute(f"PRAGMA table_info({table})")}
+                    if "codex" in cols:
+                        con.execute(f"ALTER TABLE {table} RENAME COLUMN codex TO host")
                 con.execute("""CREATE TABLE IF NOT EXISTS inbox (
                     seq INTEGER PRIMARY KEY, host TEXT NOT NULL, body TEXT NOT NULL, created REAL NOT NULL)""")
                 con.execute("PRAGMA user_version=4")
